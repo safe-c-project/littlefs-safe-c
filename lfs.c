@@ -28,25 +28,152 @@ enum {
 
 /// Caching block device operations ///
 
-static inline void lfs_cache_drop(lfs_t *lfs, lfs_cache_t *rcache) {
+// lfs->cfg is the config given to lfs_format or lfs_mount, and file->cfg the
+// one given to lfs_file_opencfg (or a static default); lfs.h requires each to
+// stay valid while mounted or open (a static, on a microcontroller). Safe C
+// has no _Static for a struct that holds pointers (safe-c-asks/04), so both
+// fields are _Unchecked, and these are the only places they are followed.
+static inline const struct lfs_config *lfs_cfg(const lfs_t *lfs) {
+    LFS_UNSAFE { return lfs->cfg; }
+}
+
+static inline const struct lfs_file_config *lfs_fcfg(const lfs_file_t *file) {
+    LFS_UNSAFE { return file->cfg; }
+}
+
+// lfs_malloc's buffer as bytes, or NULL.
+LFS_UNSAFE static inline uint8_t *LFS_OWNED LFS_NULLABLE
+        LFS_COUNTED_BY_OR_NULL(size) lfs_malloc_bytes(lfs_size_t size) {
+    void *LFS_OWNED LFS_NULLABLE p = lfs_malloc(size);
+    return (uint8_t *)p;
+}
+
+// lfs_file_config.buffer must be cache_size bytes (lfs.h); the struct has no
+// field for its size, so this is where that contract is believed.
+static inline uint8_t *LFS_STATIC LFS_COUNTED_BY(size) lfs_file_cfg_buffer(
+        const struct lfs_file_config *cfg, lfs_size_t size) {
+    (void)size;
+    LFS_UNSAFE { return LFS_FORGE(uint8_t *, cfg->buffer, size); }
+}
+
+// A config buffer (read_buffer, prog_buffer, lookahead_buffer) as bytes, as
+// lfs_bytes does, keeping it _Static.
+static inline uint8_t *LFS_STATIC LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(size)
+        lfs_static_bytes(void *LFS_STATIC LFS_NULLABLE LFS_SIZED_BY_OR_NULL(size)
+            buffer, lfs_size_t size) {
+    (void)size;
+    LFS_UNSAFE { return (uint8_t *)buffer; }
+}
+
+// A cache or lookahead buffer is NULL only between lfs_init (or
+// lfs_file_opencfg) starting and its allocation succeeding; a failed
+// allocation returns an error before any use. Under Safe C a NULL here
+// traps, where upstream would dereference it.
+static inline uint8_t *LFS_BIDI lfs_buf(
+        uint8_t *LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(size) buffer,
+        lfs_size_t size) {
+    (void)size;
+#ifdef __SAFE_C__
+    if (!buffer) {
+        __builtin_trap();
+    }
+#endif
+    return buffer;
+}
+
+// A cache's bytes (and the lookahead buffer's) are the user's static buffer
+// from the config or its own alloc, which lives until lfs_deinit or the
+// file's close; lfs_file_flush's temporary copy of the read cache shares
+// lfs->rcache's. These are the only places the _Unchecked buffer is
+// followed, and the init helpers the only places it is set.
+static inline uint8_t *LFS_BIDI lfs_cache_buf(const lfs_cache_t *c) {
+    LFS_UNSAFE { return lfs_buf(c->buffer, c->buffer_size); }
+}
+
+static inline uint8_t *LFS_BIDI lfs_lookahead_buf(lfs_t *lfs) {
+    LFS_UNSAFE {
+        return lfs_buf(lfs->lookahead.buffer, lfs->lookahead.buffer_size);
+    }
+}
+
+// Set up a cache over sbuf (the user's static buffer) or alloc (from
+// lfs_malloc; the cache owns it, lfs_free frees it). The struct is being
+// initialized, so its old alloc is garbage, not an owner, which Safe C
+// cannot tell: that assignment is why these are __unsafe.
+LFS_UNSAFE static inline void lfs_cache_init(lfs_cache_t *c,
+        uint8_t *LFS_OWNED LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(size) alloc,
+        uint8_t *LFS_STATIC LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(size) sbuf,
+        lfs_size_t size) {
+    if (alloc) {
+        c->buffer_size = size;
+        c->buffer = alloc;
+    } else {
+        c->buffer_size = size;
+        c->buffer = sbuf;
+    }
+    c->alloc = alloc;
+}
+
+LFS_UNSAFE static inline void lfs_lookahead_init(struct lfs_lookahead *l,
+        uint8_t *LFS_OWNED LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(size) alloc,
+        uint8_t *LFS_STATIC LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(size) sbuf,
+        lfs_size_t size) {
+    if (alloc) {
+        l->buffer_size = size;
+        l->buffer = alloc;
+    } else {
+        l->buffer_size = size;
+        l->buffer = sbuf;
+    }
+    l->alloc = alloc;
+}
+
+// lfs_fcfg(file)->attrs[i]: attrs may be NULL only with attr_count 0, and callers
+// stay below attr_count. Under Safe C a NULL here traps, as lfs_buf. attrs
+// is _Unchecked (an array of structs holding pointers, which a struct cannot
+// borrow); it is the file config's, valid while the file is open, and this is
+// the only place it is followed.
+static inline const struct lfs_attr *lfs_file_attr(const lfs_file_t *file,
+        unsigned i) {
+#ifdef __SAFE_C__
+    if (!lfs_fcfg(file)->attrs) {
+        __builtin_trap();
+    }
+#endif
+    LFS_UNSAFE { return &lfs_fcfg(file)->attrs[i]; }
+}
+
+// The functions that take a cache take lfs _Unchecked, and borrow it inside
+// (one line each). A cache passed with lfs is usually lfs's own
+// (&lfs->rcache), which Safe C counts as two arguments reaching one owner
+// that the call may change. What it guards against cannot happen here: a
+// cache's buffer and alloc are set only by lfs_cache_init and freed only by
+// lfs_deinit and lfs_file_close, so no call in between frees or replaces
+// what the other argument reaches.
+static inline void lfs_cache_drop(const lfs_t *LFS_UNCHECKED ulfs, lfs_cache_t *rcache) {
     // do not zero, cheaper if cache is readonly or only going to be
     // written with identical data (during relocates)
-    (void)lfs;
+    (void)ulfs;
     rcache->block = LFS_BLOCK_NULL;
 }
 
-static inline void lfs_cache_zero(lfs_t *lfs, lfs_cache_t *pcache) {
+static inline void lfs_cache_zero(const lfs_t *LFS_UNCHECKED ulfs, lfs_cache_t *pcache) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     // zero to avoid information leak
-    memset(pcache->buffer, 0xff, lfs->cfg->cache_size);
+    memset(lfs_cache_buf(pcache), 0xff, lfs_cfg(lfs)->cache_size);
     pcache->block = LFS_BLOCK_NULL;
 }
 
-static int lfs_bd_read(lfs_t *lfs,
-        const lfs_cache_t *pcache, lfs_cache_t *rcache, lfs_size_t hint,
-        lfs_block_t block, lfs_off_t off,
-        void *buffer, lfs_size_t size) {
-    uint8_t *data = buffer;
-    if (off+size > lfs->cfg->block_size
+static int lfs_bd_read(const lfs_t *LFS_UNCHECKED ulfs,
+        const lfs_cache_t *LFS_NULLABLE pcache, lfs_cache_t *rcache,
+        lfs_size_t hint, lfs_block_t block, lfs_off_t off,
+        void *LFS_SIZED_BY(buffer_size) buffer, lfs_size_t buffer_size) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
+    uint8_t *data = lfs_bytes(buffer, buffer_size);
+    lfs_size_t size = buffer_size;
+    if (off+size > lfs_cfg(lfs)->block_size
             || (lfs->block_count && block >= lfs->block_count)) {
         return LFS_ERR_CORRUPT;
     }
@@ -59,7 +186,7 @@ static int lfs_bd_read(lfs_t *lfs,
             if (off >= pcache->off) {
                 // is already in pcache?
                 diff = lfs_min(diff, pcache->size - (off-pcache->off));
-                memcpy(data, &pcache->buffer[off-pcache->off], diff);
+                memcpy(data, &lfs_cache_buf(pcache)[off-pcache->off], diff);
 
                 data += diff;
                 off += diff;
@@ -76,7 +203,7 @@ static int lfs_bd_read(lfs_t *lfs,
             if (off >= rcache->off) {
                 // is already in rcache?
                 diff = lfs_min(diff, rcache->size - (off-rcache->off));
-                memcpy(data, &rcache->buffer[off-rcache->off], diff);
+                memcpy(data, &lfs_cache_buf(rcache)[off-rcache->off], diff);
 
                 data += diff;
                 off += diff;
@@ -88,11 +215,11 @@ static int lfs_bd_read(lfs_t *lfs,
             diff = lfs_min(diff, rcache->off-off);
         }
 
-        if (size >= hint && off % lfs->cfg->read_size == 0 &&
-                size >= lfs->cfg->read_size) {
+        if (size >= hint && off % lfs_cfg(lfs)->read_size == 0 &&
+                size >= lfs_cfg(lfs)->read_size) {
             // bypass cache?
-            diff = lfs_aligndown(diff, lfs->cfg->read_size);
-            int err = lfs->cfg->read(lfs->cfg, block, off, data, diff);
+            diff = lfs_aligndown(diff, lfs_cfg(lfs)->read_size);
+            int err = lfs_cfg(lfs)->read(lfs_cfg(lfs), block, off, data, diff);
             LFS_ASSERT(err <= 0);
             if (err) {
                 return err;
@@ -107,15 +234,15 @@ static int lfs_bd_read(lfs_t *lfs,
         // load to cache, first condition can no longer fail
         LFS_ASSERT(!lfs->block_count || block < lfs->block_count);
         rcache->block = block;
-        rcache->off = lfs_aligndown(off, lfs->cfg->read_size);
+        rcache->off = lfs_aligndown(off, lfs_cfg(lfs)->read_size);
         rcache->size = lfs_min(
                 lfs_min(
-                    lfs_alignup(off+hint, lfs->cfg->read_size),
-                    lfs->cfg->block_size)
+                    lfs_alignup(off+hint, lfs_cfg(lfs)->read_size),
+                    lfs_cfg(lfs)->block_size)
                 - rcache->off,
-                lfs->cfg->cache_size);
-        int err = lfs->cfg->read(lfs->cfg, rcache->block,
-                rcache->off, rcache->buffer, rcache->size);
+                lfs_cfg(lfs)->cache_size);
+        int err = lfs_cfg(lfs)->read(lfs_cfg(lfs), rcache->block,
+                rcache->off, lfs_cache_buf(rcache), rcache->size);
         LFS_ASSERT(err <= 0);
         if (err) {
             return err;
@@ -125,11 +252,13 @@ static int lfs_bd_read(lfs_t *lfs,
     return 0;
 }
 
-static int lfs_bd_cmp(lfs_t *lfs,
-        const lfs_cache_t *pcache, lfs_cache_t *rcache, lfs_size_t hint,
-        lfs_block_t block, lfs_off_t off,
-        const void *buffer, lfs_size_t size) {
-    const uint8_t *data = buffer;
+static int lfs_bd_cmp(const lfs_t *LFS_UNCHECKED ulfs,
+        const lfs_cache_t *LFS_NULLABLE pcache, lfs_cache_t *rcache,
+        lfs_size_t hint, lfs_block_t block, lfs_off_t off,
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
+    const uint8_t *data = lfs_cbytes(buffer, size);
     lfs_size_t diff = 0;
 
     for (lfs_off_t i = 0; i < size; i += diff) {
@@ -152,9 +281,11 @@ static int lfs_bd_cmp(lfs_t *lfs,
     return LFS_CMP_EQ;
 }
 
-static int lfs_bd_crc(lfs_t *lfs,
-        const lfs_cache_t *pcache, lfs_cache_t *rcache, lfs_size_t hint,
+static int lfs_bd_crc(const lfs_t *LFS_UNCHECKED ulfs,
+        const lfs_cache_t *LFS_NULLABLE pcache, lfs_cache_t *rcache, lfs_size_t hint,
         lfs_block_t block, lfs_off_t off, lfs_size_t size, uint32_t *crc) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     lfs_size_t diff = 0;
 
     for (lfs_off_t i = 0; i < size; i += diff) {
@@ -174,13 +305,15 @@ static int lfs_bd_crc(lfs_t *lfs,
 }
 
 #ifndef LFS_READONLY
-static int lfs_bd_flush(lfs_t *lfs,
+static int lfs_bd_flush(const lfs_t *LFS_UNCHECKED ulfs,
         lfs_cache_t *pcache, lfs_cache_t *rcache, bool validate) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     if (pcache->block != LFS_BLOCK_NULL && pcache->block != LFS_BLOCK_INLINE) {
         LFS_ASSERT(pcache->block < lfs->block_count);
-        lfs_size_t diff = lfs_alignup(pcache->size, lfs->cfg->prog_size);
-        int err = lfs->cfg->prog(lfs->cfg, pcache->block,
-                pcache->off, pcache->buffer, diff);
+        lfs_size_t diff = lfs_alignup(pcache->size, lfs_cfg(lfs)->prog_size);
+        int err = lfs_cfg(lfs)->prog(lfs_cfg(lfs), pcache->block,
+                pcache->off, lfs_cache_buf(pcache), diff);
         LFS_ASSERT(err <= 0);
         if (err) {
             return err;
@@ -191,7 +324,7 @@ static int lfs_bd_flush(lfs_t *lfs,
             lfs_cache_drop(lfs, rcache);
             int res = lfs_bd_cmp(lfs,
                     NULL, rcache, diff,
-                    pcache->block, pcache->off, pcache->buffer, diff);
+                    pcache->block, pcache->off, lfs_cache_buf(pcache), diff);
             if (res < 0) {
                 return res;
             }
@@ -209,8 +342,10 @@ static int lfs_bd_flush(lfs_t *lfs,
 #endif
 
 #ifndef LFS_READONLY
-static int lfs_bd_sync(lfs_t *lfs,
+static int lfs_bd_sync(const lfs_t *LFS_UNCHECKED ulfs,
         lfs_cache_t *pcache, lfs_cache_t *rcache, bool validate) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     lfs_cache_drop(lfs, rcache);
 
     int err = lfs_bd_flush(lfs, pcache, rcache, validate);
@@ -218,36 +353,39 @@ static int lfs_bd_sync(lfs_t *lfs,
         return err;
     }
 
-    err = lfs->cfg->sync(lfs->cfg);
+    err = lfs_cfg(lfs)->sync(lfs_cfg(lfs));
     LFS_ASSERT(err <= 0);
     return err;
 }
 #endif
 
 #ifndef LFS_READONLY
-static int lfs_bd_prog(lfs_t *lfs,
+static int lfs_bd_prog(const lfs_t *LFS_UNCHECKED ulfs,
         lfs_cache_t *pcache, lfs_cache_t *rcache, bool validate,
         lfs_block_t block, lfs_off_t off,
-        const void *buffer, lfs_size_t size) {
-    const uint8_t *data = buffer;
+        const void *LFS_SIZED_BY(buffer_size) buffer, lfs_size_t buffer_size) {
+    const lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
+    const uint8_t *data = lfs_cbytes(buffer, buffer_size);
+    lfs_size_t size = buffer_size;
     LFS_ASSERT(block == LFS_BLOCK_INLINE || block < lfs->block_count);
-    LFS_ASSERT(off + size <= lfs->cfg->block_size);
+    LFS_ASSERT(off + size <= lfs_cfg(lfs)->block_size);
 
     while (size > 0) {
         if (block == pcache->block &&
                 off >= pcache->off &&
-                off < pcache->off + lfs->cfg->cache_size) {
+                off < pcache->off + lfs_cfg(lfs)->cache_size) {
             // already fits in pcache?
             lfs_size_t diff = lfs_min(size,
-                    lfs->cfg->cache_size - (off-pcache->off));
-            memcpy(&pcache->buffer[off-pcache->off], data, diff);
+                    lfs_cfg(lfs)->cache_size - (off-pcache->off));
+            memcpy(&lfs_cache_buf(pcache)[off-pcache->off], data, diff);
 
             data += diff;
             off += diff;
             size -= diff;
 
             pcache->size = lfs_max(pcache->size, off - pcache->off);
-            if (pcache->size == lfs->cfg->cache_size) {
+            if (pcache->size == lfs_cfg(lfs)->cache_size) {
                 // eagerly flush out pcache if we fill up
                 int err = lfs_bd_flush(lfs, pcache, rcache, validate);
                 if (err) {
@@ -264,7 +402,7 @@ static int lfs_bd_prog(lfs_t *lfs,
 
         // prepare pcache, first condition can no longer fail
         pcache->block = block;
-        pcache->off = lfs_aligndown(off, lfs->cfg->prog_size);
+        pcache->off = lfs_aligndown(off, lfs_cfg(lfs)->prog_size);
         pcache->size = 0;
     }
 
@@ -273,9 +411,9 @@ static int lfs_bd_prog(lfs_t *lfs,
 #endif
 
 #ifndef LFS_READONLY
-static int lfs_bd_erase(lfs_t *lfs, lfs_block_t block) {
+static int lfs_bd_erase(const lfs_t *lfs, lfs_block_t block) {
     LFS_ASSERT(block < lfs->block_count);
-    int err = lfs->cfg->erase(lfs->cfg, block);
+    int err = lfs_cfg(lfs)->erase(lfs_cfg(lfs), block);
     LFS_ASSERT(err <= 0);
     return err;
 }
@@ -285,17 +423,44 @@ static int lfs_bd_erase(lfs_t *lfs, lfs_block_t block) {
 /// Small type-level utilities ///
 
 // some operations on paths
-static inline lfs_size_t lfs_path_namelen(const char *path) {
-    return (lfs_size_t)strcspn(path, "/");
+//
+// A path is walked as len bytes by offset: its terminator is at s[len],
+// outside the view, so "end of string" is off == len. (strspn/strcspn and
+// "name += n" on a terminated pointer cannot be bounds checked.)
+struct LFS_VIEW lfs_path {
+    const char *LFS_COUNTED_BY(len) s;
+    lfs_size_t len;
+};
+
+static inline struct lfs_path lfs_path_view(const char *path) {
+    const char *LFS_BIDI s = LFS_STRVIEW(path);
+    lfs_size_t len = (lfs_size_t)strlen(path);
+    struct lfs_path p = {s, len};
+    return p;
 }
 
-static inline bool lfs_path_islast(const char *path) {
-    lfs_size_t namelen = lfs_path_namelen(path);
-    return path[namelen + strspn(path + namelen, "/")] == '\0';
+// number of bytes from off that are (isslash) or are not (!isslash) '/'
+static inline lfs_size_t lfs_path_span(const struct lfs_path *p,
+        lfs_size_t off, bool isslash) {
+    lfs_size_t i = off;
+    while (i < p->len && (p->s[i] == '/') == isslash) {
+        i += 1;
+    }
+    return i - off;
 }
 
-static inline bool lfs_path_isdir(const char *path) {
-    return path[lfs_path_namelen(path)] != '\0';
+static inline lfs_size_t lfs_path_namelen(const struct lfs_path *p,
+        lfs_size_t off) {
+    return lfs_path_span(p, off, false);
+}
+
+static inline bool lfs_path_islast(const struct lfs_path *p, lfs_size_t off) {
+    lfs_size_t namelen = lfs_path_namelen(p, off);
+    return off + namelen + lfs_path_span(p, off + namelen, true) == p->len;
+}
+
+static inline bool lfs_path_isdir(const struct lfs_path *p, lfs_size_t off) {
+    return off + lfs_path_namelen(p, off) != p->len;
 }
 
 // operations on block pairs
@@ -388,10 +553,13 @@ static inline lfs_size_t lfs_tag_dsize(lfs_tag_t tag) {
     return sizeof(tag) + lfs_tag_size(tag + lfs_tag_isdelete(tag));
 }
 
-// operations on attributes in attribute lists
+// operations on attributes in attribute lists. A list is built on the stack
+// for one commit (LFS_MKATTRS) from pointers that outlive it; Safe C has no
+// rule for an array of borrows, so buffer is _Unchecked and followed only by
+// the lfs_attr_* helpers below, which type it by its tag.
 struct lfs_mattr {
     lfs_tag_t tag;
-    const void *buffer;
+    const void *LFS_UNCHECKED LFS_NULLABLE buffer;
 };
 
 struct lfs_diskoff {
@@ -399,9 +567,144 @@ struct lfs_diskoff {
     lfs_off_t off;
 };
 
+#ifndef LFS_READONLY
+// A file's attribute list as an LFS_FROM_USERATTRS buffer (lfs_attr_user
+// reads it back as lfs_attrs).
+LFS_UNSAFE static inline const void *LFS_UNCHECKED LFS_NULLABLE
+        lfs_file_userattrs(const lfs_file_t *file) {
+    return lfs_fcfg(file)->attrs;
+}
+#endif
+
+// The buffer of an attribute in lfs_dir_traverse and its callbacks is, by
+// its tag: an lfs_diskoff when the tag was read from disk (lfs_dir_traverse
+// sets bit 31 then, which LFS_MKTAG never does), the source lfs_mdir_t for
+// LFS_FROM_MOVE, lfs_tag_size(tag) lfs_attrs for LFS_FROM_USERATTRS, and
+// otherwise lfs_tag_size(tag) bytes or NULL (LFS_MKATTRS pairs each tag with
+// its buffer). These are the only conversions of that buffer; each caller
+// checks the tag first.
+// The results are _Static: what an attribute points to outlives the commit
+// or fetch that reads it, and Safe C has no lifetime for "this call"; each
+// caller uses the result before it returns. (The pointees hold no pointers.)
+#ifndef LFS_READONLY
+LFS_UNSAFE static inline const struct lfs_diskoff *LFS_STATIC lfs_attr_disk(
+        const void *LFS_UNCHECKED LFS_NULLABLE buffer) {
+    return (const struct lfs_diskoff*)buffer;
+}
+
+LFS_UNSAFE static inline const struct lfs_mdir *LFS_STATIC lfs_attr_mdir(
+        const void *LFS_UNCHECKED LFS_NULLABLE buffer) {
+    return (const struct lfs_mdir*)buffer;
+}
+
+// The i-th of the n lfs_attrs: its type, size and buffer (lfs_attr holds a
+// pointer, so it is read here rather than returned). A 0-byte attribute's
+// buffer is NULL, as in lfs_commitattr (safe-c-asks/03).
+LFS_UNSAFE static inline void lfs_attr_user(
+        const void *LFS_UNCHECKED LFS_NULLABLE buffer, lfs_size_t n,
+        lfs_size_t i, uint8_t *type, lfs_size_t *size,
+        const void *LFS_UNCHECKED LFS_NULLABLE *ubuffer) {
+    (void)n;
+    const struct lfs_attr *LFS_BIDI a = LFS_FORGE(const struct lfs_attr *,
+            buffer, n*sizeof(struct lfs_attr));
+    *type = a[i].type;
+    *size = a[i].size;
+    *ubuffer = (a[i].size == 0) ? NULL : a[i].buffer;
+}
+
+static inline const uint8_t *LFS_STATIC LFS_COUNTED_BY_OR_NULL(n)
+        lfs_attr_bytes(const void *LFS_UNCHECKED LFS_NULLABLE buffer,
+            lfs_size_t n) {
+    (void)n;
+    LFS_UNSAFE { return LFS_FORGE(const uint8_t *, buffer, n); }
+}
+#endif
+
+// Callback data passed as void *, both ways. Each pair is used only by the
+// callbacks that take that type and by the calls that hand them one (a
+// number needs no _to_data: Safe C converts its address to void * itself).
+#define LFS_CB_FROM_DATA(name, T) \
+    LFS_UNSAFE static inline T *name##_from_data(void *p) { \
+        return (T*)p; \
+    }
+#define LFS_CB_DATA(name, T) \
+    LFS_UNSAFE static inline void *name##_to_data(T *p) { \
+        return (void*)p; \
+    } \
+    LFS_CB_FROM_DATA(name, T)
+LFS_CB_FROM_DATA(lfs_size, lfs_size_t)
+#ifndef LFS_READONLY
+LFS_CB_DATA(lfs_lfs, lfs_t)
+#endif
+
+// Open dirs and files are on one list, lfs->mlist: lfs_dir_t and lfs_file_t
+// both start with lfs_mlist's fields (next, id, type, m) in its order. These
+// are the only conversions between them; a caller reads a dir's or file's
+// own fields only after checking type (LFS_TYPE_DIR or LFS_TYPE_REG).
+LFS_UNSAFE static inline struct lfs_mlist *lfs_dir_mlist(lfs_dir_t *dir) {
+    return (struct lfs_mlist*)dir;
+}
+
+LFS_UNSAFE static inline struct lfs_mlist *lfs_file_mlist(lfs_file_t *file) {
+    return (struct lfs_mlist*)file;
+}
+
+LFS_UNSAFE static inline lfs_dir_t *lfs_mlist_dir(struct lfs_mlist *m) {
+    return (lfs_dir_t*)m;
+}
+
+LFS_UNSAFE static inline lfs_file_t *LFS_NULLABLE lfs_mlist_file(
+        struct lfs_mlist *LFS_NULLABLE m) {
+    return (lfs_file_t*)m;
+}
+
+// The links of the open list (lfs->mlist, and next in each entry) are
+// _Unchecked: the list threads through lfs_dir_t and lfs_file_t in user
+// memory, which a struct cannot borrow. An entry is on the list from
+// lfs_dir_open or lfs_file_open until it is closed (lfs.h requires it to
+// stay valid until then), or, for the stack mdir of mkdir, remove and
+// rename, for that one call. These are the only places a link is followed.
+// The result borrows from anchor, a local of the function that walks the
+// list, so no entry is kept past that function.
+struct lfs_anchor {
+    uint8_t unused;
+};
+
+static inline struct lfs_mlist *LFS_NULLABLE lfs_mlist_at(
+        const struct lfs_anchor *anchor, struct lfs_mlist *LFS_UNCHECKED LFS_NULLABLE m) {
+    (void)anchor;
+    LFS_UNSAFE { return m; }
+}
+
+// (and lfs itself, for lfs_fs_traverse_)
+static inline lfs_t *lfs_at(const struct lfs_anchor *anchor,
+        lfs_t *LFS_UNCHECKED l) {
+    (void)anchor;
+    LFS_UNSAFE { return l; }
+}
+
+#ifndef LFS_READONLY
+static inline lfs_file_t *LFS_NULLABLE lfs_file_at(
+        const struct lfs_anchor *anchor, struct lfs_file *LFS_UNCHECKED LFS_NULLABLE f) {
+    (void)anchor;
+    LFS_UNSAFE { return f; }
+}
+#endif
+
+// A pair of lfs's own (lfs->root) passed with lfs, as a copy: Safe C does not
+// let one argument reach into another that the call may change. The callees
+// do not change the original while they run.
+#define LFS_PAIR_COPY(p) ((const lfs_block_t[2]){(p)[0], (p)[1]})
+
 #define LFS_MKATTRS(...) \
     (struct lfs_mattr[]){__VA_ARGS__}, \
     sizeof((struct lfs_mattr[]){__VA_ARGS__}) / sizeof(struct lfs_mattr)
+
+// An empty attribute list: attrs are never NULL, so Safe C needs no null
+// check before each attrs[i] (attrcount says how many are used).
+// (A compound literal, not a static: a static holding a pointer is global
+// state to Safe C.)
+#define LFS_NOATTRS ((const struct lfs_mattr[1]){{0, NULL}})
 
 // operations on global state
 static inline void lfs_gstate_xor(lfs_gstate_t *a, const lfs_gstate_t *b) {
@@ -435,7 +738,7 @@ static inline bool lfs_gstate_needssuperblock(const lfs_gstate_t *a) {
 }
 
 static inline bool lfs_gstate_hasmovehere(const lfs_gstate_t *a,
-        const lfs_block_t *pair) {
+        const lfs_block_t pair[2]) {
     return lfs_tag_type1(a->tag) && lfs_pair_cmp(a->pair, pair) == 0;
 }
 
@@ -505,10 +808,12 @@ static inline void lfs_superblock_tole32(lfs_superblock_t *superblock) {
 #endif
 
 #ifndef LFS_NO_ASSERT
-static bool lfs_mlist_isopen(struct lfs_mlist *head,
+static bool lfs_mlist_isopen(struct lfs_mlist *LFS_UNCHECKED LFS_NULLABLE head,
         struct lfs_mlist *node) {
-    for (struct lfs_mlist **p = &head; *p; p = &(*p)->next) {
-        if (*p == (struct lfs_mlist*)node) {
+    struct lfs_anchor anchor = {0};
+    for (struct lfs_mlist *LFS_NULLABLE d = lfs_mlist_at(&anchor, head); d;
+            d = lfs_mlist_at(&anchor, d->next)) {
+        if (d == node) {
             return true;
         }
     }
@@ -518,9 +823,18 @@ static bool lfs_mlist_isopen(struct lfs_mlist *head,
 #endif
 
 static void lfs_mlist_remove(lfs_t *lfs, struct lfs_mlist *mlist) {
-    for (struct lfs_mlist **p = &lfs->mlist; *p; p = &(*p)->next) {
-        if (*p == mlist) {
-            *p = (*p)->next;
+    // (upstream walks a pointer to each link; this walks the entries and
+    // unlinks from the one before)
+    if (lfs->mlist == mlist) {
+        lfs->mlist = mlist->next;
+        return;
+    }
+
+    struct lfs_anchor anchor = {0};
+    for (struct lfs_mlist *LFS_NULLABLE d = lfs_mlist_at(&anchor, lfs->mlist);
+            d; d = lfs_mlist_at(&anchor, d->next)) {
+        if (d->next == mlist) {
+            d->next = mlist->next;
             break;
         }
     }
@@ -531,12 +845,19 @@ static void lfs_mlist_append(lfs_t *lfs, struct lfs_mlist *mlist) {
     lfs->mlist = mlist;
 }
 
+// Put a stack mdir on the open list for one operation, so a relocation
+// during its commits updates it too. Its next is already lfs->mlist, and
+// the caller sets lfs->mlist back to it on every return path.
+static void lfs_mlist_push(lfs_t *lfs, struct lfs_mlist *mlist) {
+    lfs->mlist = mlist;
+}
+
 // some other filesystem operations
 static uint32_t lfs_fs_disk_version(lfs_t *lfs) {
     (void)lfs;
 #ifdef LFS_MULTIVERSION
-    if (lfs->cfg->disk_version) {
-        return lfs->cfg->disk_version;
+    if (lfs_cfg(lfs)->disk_version) {
+        return lfs_cfg(lfs)->disk_version;
     } else
 #endif
     {
@@ -557,22 +878,22 @@ static uint16_t lfs_fs_disk_version_minor(lfs_t *lfs) {
 /// Internal operations predeclared here ///
 #ifndef LFS_READONLY
 static int lfs_dir_commit(lfs_t *lfs, lfs_mdir_t *dir,
-        const struct lfs_mattr *attrs, int attrcount);
+        const struct lfs_mattr *LFS_BIDI attrs, int attrcount);
 static int lfs_dir_compact(lfs_t *lfs,
-        lfs_mdir_t *dir, const struct lfs_mattr *attrs, int attrcount,
+        lfs_mdir_t *dir, const struct lfs_mattr *LFS_BIDI attrs, int attrcount,
         lfs_mdir_t *source, uint16_t begin, uint16_t end);
 static lfs_ssize_t lfs_file_flushedwrite(lfs_t *lfs, lfs_file_t *file,
-        const void *buffer, lfs_size_t size);
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 static lfs_ssize_t lfs_file_write_(lfs_t *lfs, lfs_file_t *file,
-        const void *buffer, lfs_size_t size);
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 static int lfs_file_sync_(lfs_t *lfs, lfs_file_t *file);
 static int lfs_file_outline(lfs_t *lfs, lfs_file_t *file);
 static int lfs_file_flush(lfs_t *lfs, lfs_file_t *file);
 
 static int lfs_fs_deorphan(lfs_t *lfs, bool powerloss);
 static int lfs_fs_preporphans(lfs_t *lfs, int8_t orphans);
-static void lfs_fs_prepmove(lfs_t *lfs,
-        uint16_t id, const lfs_block_t pair[2]);
+static void lfs_fs_prepmove(lfs_t *lfs, uint16_t id,
+        const lfs_block_t *LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(2) pair);
 static int lfs_fs_pred(lfs_t *lfs, const lfs_block_t dir[2],
         lfs_mdir_t *pdir);
 static lfs_stag_t lfs_fs_parent(lfs_t *lfs, const lfs_block_t dir[2],
@@ -589,15 +910,15 @@ static int lfs1_traverse(lfs_t *lfs,
 
 static int lfs_dir_rewind_(lfs_t *lfs, lfs_dir_t *dir);
 
-static lfs_ssize_t lfs_file_flushedread(lfs_t *lfs, lfs_file_t *file,
-        void *buffer, lfs_size_t size);
+static lfs_ssize_t lfs_file_flushedread(lfs_t *LFS_UNCHECKED ulfs,
+        lfs_file_t *file, void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 static lfs_ssize_t lfs_file_read_(lfs_t *lfs, lfs_file_t *file,
-        void *buffer, lfs_size_t size);
+        void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 static int lfs_file_close_(lfs_t *lfs, lfs_file_t *file);
 static lfs_soff_t lfs_file_size_(lfs_t *lfs, lfs_file_t *file);
 
 static lfs_ssize_t lfs_fs_size_(lfs_t *lfs);
-static int lfs_fs_traverse_(lfs_t *lfs,
+static int lfs_fs_traverse_(lfs_t *LFS_UNCHECKED ulfs,
         int (*cb)(void *data, lfs_block_t block), void *data,
         bool includeorphans);
 
@@ -625,12 +946,12 @@ static void lfs_alloc_drop(lfs_t *lfs) {
 
 #ifndef LFS_READONLY
 static int lfs_alloc_lookahead(void *p, lfs_block_t block) {
-    lfs_t *lfs = (lfs_t*)p;
+    lfs_t *lfs = lfs_lfs_from_data(p);
     lfs_block_t off = ((block - lfs->lookahead.start)
             + lfs->block_count) % lfs->block_count;
 
     if (off < lfs->lookahead.size) {
-        lfs->lookahead.buffer[off / 8] |= 1U << (off % 8);
+        lfs_lookahead_buf(lfs)[off / 8] |= 1U << (off % 8);
     }
 
     return 0;
@@ -647,12 +968,12 @@ static int lfs_alloc_scan(lfs_t *lfs) {
             % lfs->block_count;
     lfs->lookahead.next = 0;
     lfs->lookahead.size = lfs_min(
-            8*lfs->cfg->lookahead_size,
+            8*lfs_cfg(lfs)->lookahead_size,
             lfs->lookahead.ckpoint);
 
     // find mask of free blocks from tree
-    memset(lfs->lookahead.buffer, 0, lfs->cfg->lookahead_size);
-    int err = lfs_fs_traverse_(lfs, lfs_alloc_lookahead, lfs, true);
+    memset(lfs_lookahead_buf(lfs), 0, lfs_cfg(lfs)->lookahead_size);
+    int err = lfs_fs_traverse_(lfs, lfs_alloc_lookahead, lfs_lfs_to_data(lfs), true);
     if (err) {
         lfs_alloc_drop(lfs);
         return err;
@@ -667,7 +988,7 @@ static int lfs_alloc(lfs_t *lfs, lfs_block_t *block) {
     while (true) {
         // scan our lookahead buffer for free blocks
         while (lfs->lookahead.next < lfs->lookahead.size) {
-            if (!(lfs->lookahead.buffer[lfs->lookahead.next / 8]
+            if (!(lfs_lookahead_buf(lfs)[lfs->lookahead.next / 8]
                     & (1U << (lfs->lookahead.next % 8)))) {
                 // found a free block
                 *block = (lfs->lookahead.start + lfs->lookahead.next)
@@ -680,7 +1001,7 @@ static int lfs_alloc(lfs_t *lfs, lfs_block_t *block) {
                     lfs->lookahead.ckpoint -= 1;
 
                     if (lfs->lookahead.next >= lfs->lookahead.size
-                            || !(lfs->lookahead.buffer[lfs->lookahead.next / 8]
+                            || !(lfs_lookahead_buf(lfs)[lfs->lookahead.next / 8]
                                 & (1U << (lfs->lookahead.next % 8)))) {
                         return 0;
                     }
@@ -718,7 +1039,8 @@ static int lfs_alloc(lfs_t *lfs, lfs_block_t *block) {
 /// Metadata pair and directory operations ///
 static lfs_stag_t lfs_dir_getslice(lfs_t *lfs, const lfs_mdir_t *dir,
         lfs_tag_t gmask, lfs_tag_t gtag,
-        lfs_off_t goff, void *gbuffer, lfs_size_t gsize) {
+        lfs_off_t goff, void *LFS_SIZED_BY(gsize) gbuffer, lfs_size_t gsize) {
+    uint8_t *gdata = lfs_bytes(gbuffer, gsize);
     lfs_off_t off = dir->off;
     lfs_tag_t ntag = dir->etag;
     lfs_stag_t gdiff = 0;
@@ -768,13 +1090,13 @@ static lfs_stag_t lfs_dir_getslice(lfs_t *lfs, const lfs_mdir_t *dir,
             lfs_size_t diff = lfs_min(lfs_tag_size(tag), gsize);
             err = lfs_bd_read(lfs,
                     NULL, &lfs->rcache, diff,
-                    dir->pair[0], off+sizeof(tag)+goff, gbuffer, diff);
+                    dir->pair[0], off+sizeof(tag)+goff, gdata, diff);
             LFS_ASSERT(err <= 0);
             if (err) {
                 return err;
             }
 
-            memset((uint8_t*)gbuffer + diff, 0, gsize - diff);
+            memset(gdata + diff, 0, gsize - diff);
 
             return tag + gdiff;
         }
@@ -783,19 +1105,24 @@ static lfs_stag_t lfs_dir_getslice(lfs_t *lfs, const lfs_mdir_t *dir,
     return LFS_ERR_NOENT;
 }
 
+// buffer holds the tag's size, lfs_tag_size(gtag), checked at each call.
 static lfs_stag_t lfs_dir_get(lfs_t *lfs, const lfs_mdir_t *dir,
-        lfs_tag_t gmask, lfs_tag_t gtag, void *buffer) {
+        lfs_tag_t gmask, lfs_tag_t gtag,
+        void *LFS_SIZED_BY(gtag & 0x3ff) buffer) {
     return lfs_dir_getslice(lfs, dir,
             gmask, gtag,
             0, buffer, lfs_tag_size(gtag));
 }
 
-static int lfs_dir_getread(lfs_t *lfs, const lfs_mdir_t *dir,
-        const lfs_cache_t *pcache, lfs_cache_t *rcache, lfs_size_t hint,
-        lfs_tag_t gmask, lfs_tag_t gtag,
-        lfs_off_t off, void *buffer, lfs_size_t size) {
-    uint8_t *data = buffer;
-    if (off+size > lfs->cfg->block_size) {
+static int lfs_dir_getread(lfs_t *LFS_UNCHECKED ulfs, const lfs_mdir_t *dir,
+        const lfs_cache_t *LFS_NULLABLE pcache, lfs_cache_t *rcache,
+        lfs_size_t hint, lfs_tag_t gmask, lfs_tag_t gtag, lfs_off_t off,
+        void *LFS_SIZED_BY(buffer_size) buffer, lfs_size_t buffer_size) {
+    lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
+    uint8_t *data = lfs_bytes(buffer, buffer_size);
+    lfs_size_t size = buffer_size;
+    if (off+size > lfs_cfg(lfs)->block_size) {
         return LFS_ERR_CORRUPT;
     }
 
@@ -807,7 +1134,7 @@ static int lfs_dir_getread(lfs_t *lfs, const lfs_mdir_t *dir,
             if (off >= pcache->off) {
                 // is already in pcache?
                 diff = lfs_min(diff, pcache->size - (off-pcache->off));
-                memcpy(data, &pcache->buffer[off-pcache->off], diff);
+                memcpy(data, &lfs_cache_buf(pcache)[off-pcache->off], diff);
 
                 data += diff;
                 off += diff;
@@ -824,7 +1151,7 @@ static int lfs_dir_getread(lfs_t *lfs, const lfs_mdir_t *dir,
             if (off >= rcache->off) {
                 // is already in rcache?
                 diff = lfs_min(diff, rcache->size - (off-rcache->off));
-                memcpy(data, &rcache->buffer[off-rcache->off], diff);
+                memcpy(data, &lfs_cache_buf(rcache)[off-rcache->off], diff);
 
                 data += diff;
                 off += diff;
@@ -835,11 +1162,11 @@ static int lfs_dir_getread(lfs_t *lfs, const lfs_mdir_t *dir,
 
         // load to cache, first condition can no longer fail
         rcache->block = LFS_BLOCK_INLINE;
-        rcache->off = lfs_aligndown(off, lfs->cfg->read_size);
-        rcache->size = lfs_min(lfs_alignup(off+hint, lfs->cfg->read_size),
-                lfs->cfg->cache_size);
+        rcache->off = lfs_aligndown(off, lfs_cfg(lfs)->read_size);
+        rcache->size = lfs_min(lfs_alignup(off+hint, lfs_cfg(lfs)->read_size),
+                lfs_cfg(lfs)->cache_size);
         int err = lfs_dir_getslice(lfs, dir, gmask, gtag,
-                rcache->off, rcache->buffer, rcache->size);
+                rcache->off, lfs_cache_buf(rcache), rcache->size);
         if (err < 0) {
             return err;
         }
@@ -849,9 +1176,8 @@ static int lfs_dir_getread(lfs_t *lfs, const lfs_mdir_t *dir,
 }
 
 #ifndef LFS_READONLY
-static int lfs_dir_traverse_filter(void *p,
-        lfs_tag_t tag, const void *buffer) {
-    lfs_tag_t *filtertag = p;
+static int lfs_dir_traverse_filter(lfs_tag_t *filtertag,
+        lfs_tag_t tag, const void *LFS_UNCHECKED LFS_NULLABLE buffer) {
     (void)buffer;
 
     // which mask depends on unique bit in tag structure
@@ -888,11 +1214,27 @@ static int lfs_dir_traverse_filter(void *p,
 //
 #define LFS_DIR_TRAVERSE_DEPTH 3
 
+// A saved level of lfs_dir_traverse. It holds no pointers: what a level
+// points at is one of a fixed few, so a flag or an index names it.
+// - dir: the dir passed in, or (moved) the source of the LFS_FROM_MOVE
+//   being traversed. A move is followed only at a level that is neither a
+//   filter nor a move, so one move source is live at a time.
+// - attrs: the list passed in, from index ai; a move level has none
+//   (attrcount 0).
+// - cb and data: the ones passed in, or (filtering) lfs_dir_traverse_filter
+//   on the saved tag of the level below it, stack[sp-1].tag.
+// - buffer: &disk for a tag read from disk, attrs[ai-1].buffer for the
+//   attribute just taken, or none.
+enum {
+    LFS_TRAVERSE_NONE = 0,
+    LFS_TRAVERSE_DISK = 1,
+    LFS_TRAVERSE_ATTR = 2,
+};
+
 struct lfs_dir_traverse {
-    const lfs_mdir_t *dir;
     lfs_off_t off;
     lfs_tag_t ptag;
-    const struct lfs_mattr *attrs;
+    int ai;
     int attrcount;
 
     lfs_tag_t tmask;
@@ -901,51 +1243,76 @@ struct lfs_dir_traverse {
     uint16_t end;
     int16_t diff;
 
-    int (*cb)(void *data, lfs_tag_t tag, const void *buffer);
-    void *data;
+    bool moved;
+    bool filtering;
+    uint8_t from;
 
     lfs_tag_t tag;
-    const void *buffer;
     struct lfs_diskoff disk;
 };
 
 static int lfs_dir_traverse(lfs_t *lfs,
         const lfs_mdir_t *dir, lfs_off_t off, lfs_tag_t ptag,
-        const struct lfs_mattr *attrs, int attrcount,
+        const struct lfs_mattr *LFS_BIDI attrs, int attrcount,
         lfs_tag_t tmask, lfs_tag_t ttag,
         uint16_t begin, uint16_t end, int16_t diff,
-        int (*cb)(void *data, lfs_tag_t tag, const void *buffer), void *data) {
+        int (*cb)(lfs_t *lfs, void *data,
+            lfs_tag_t tag, const void *LFS_UNCHECKED LFS_NULLABLE buffer),
+        void *data) {
     // This function in inherently recursive, but bounded. To allow tool-based
     // analysis without unnecessary code-cost we use an explicit stack
     struct lfs_dir_traverse stack[LFS_DIR_TRAVERSE_DEPTH-1];
     unsigned sp = 0;
     int res;
 
+    // the level being traversed (see struct lfs_dir_traverse); the move
+    // source, when moved, is lfs_attr_mdir(attrs[moveai-1].buffer)
+    bool moved = false;
+    int moveai = 0;
+    bool filtering = false;
+    int ai = 0;
+    uint8_t from = LFS_TRAVERSE_NONE;
+
     // iterate over directory and attrs
     lfs_tag_t tag;
-    const void *buffer;
+    const void *LFS_SINGLE LFS_UNCHECKED LFS_NULLABLE buffer;
     struct lfs_diskoff disk = {0};
     while (true) {
         {
-            if (off+lfs_tag_dsize(ptag) < dir->off) {
+            // (read through dir or the move source, not through one pointer
+            // that is either: Safe C does not let a borrow point into two
+            // different objects)
+            lfs_off_t diroff;
+            lfs_block_t dirblock;
+            if (moved) {
+                const lfs_mdir_t *m = lfs_attr_mdir(attrs[moveai-1].buffer);
+                diroff = m->off;
+                dirblock = m->pair[0];
+            } else {
+                diroff = dir->off;
+                dirblock = dir->pair[0];
+            }
+            if (off+lfs_tag_dsize(ptag) < diroff) {
                 off += lfs_tag_dsize(ptag);
                 int err = lfs_bd_read(lfs,
                         NULL, &lfs->rcache, sizeof(tag),
-                        dir->pair[0], off, &tag, sizeof(tag));
+                        dirblock, off, &tag, sizeof(tag));
                 if (err) {
                     return err;
                 }
 
                 tag = (lfs_frombe32(tag) ^ ptag) | 0x80000000;
-                disk.block = dir->pair[0];
+                disk.block = dirblock;
                 disk.off = off+sizeof(lfs_tag_t);
                 buffer = &disk;
+                from = LFS_TRAVERSE_DISK;
                 ptag = tag;
             } else if (attrcount > 0) {
-                tag = attrs[0].tag;
-                buffer = attrs[0].buffer;
-                attrs += 1;
+                tag = attrs[ai].tag;
+                buffer = attrs[ai].buffer;
+                from = LFS_TRAVERSE_ATTR;
                 attrcount -= 1;
+                ai += 1;
             } else {
                 // finished traversal, pop from stack?
                 res = 0;
@@ -963,20 +1330,19 @@ static int lfs_dir_traverse(lfs_t *lfs,
                 // recurse, scan for duplicates, and update tag based on
                 // creates/deletes
                 stack[sp] = (struct lfs_dir_traverse){
-                    .dir        = dir,
                     .off        = off,
                     .ptag       = ptag,
-                    .attrs      = attrs,
+                    .ai         = ai,
                     .attrcount  = attrcount,
                     .tmask      = tmask,
                     .ttag       = ttag,
                     .begin      = begin,
                     .end        = end,
                     .diff       = diff,
-                    .cb         = cb,
-                    .data       = data,
+                    .moved      = moved,
+                    .filtering  = filtering,
+                    .from       = from,
                     .tag        = tag,
-                    .buffer     = buffer,
                     .disk       = disk,
                 };
                 sp += 1;
@@ -986,8 +1352,7 @@ static int lfs_dir_traverse(lfs_t *lfs,
                 begin = 0;
                 end = 0;
                 diff = 0;
-                cb = lfs_dir_traverse_filter;
-                data = &stack[sp-1].tag;
+                filtering = true;
                 continue;
             }
         }
@@ -1002,6 +1367,13 @@ popped:
         // handle special cases for mcu-side operations
         if (lfs_tag_type3(tag) == LFS_FROM_NOOP) {
             // do nothing
+        } else if (from == LFS_TRAVERSE_DISK
+                && ((lfs_tag_type3(tag) == LFS_FROM_MOVE && !filtering)
+                    || (lfs_tag_type3(tag) == LFS_FROM_USERATTRS
+                        && lfs_tag_size(tag) > 0))) {
+            // A FROM_MOVE or FROM_USERATTRS tag is never written to disk, so
+            // one read from disk is corruption (see upstream issue #1213).
+            return LFS_ERR_CORRUPT;
         } else if (lfs_tag_type3(tag) == LFS_FROM_MOVE) {
             // Without this condition, lfs_dir_traverse can exhibit an
             // extremely expensive O(n^3) of nested loops when renaming.
@@ -1019,34 +1391,34 @@ popped:
             //
             // This check skips this unnecessary recursive filtering explicitly,
             // reducing this runtime from O(n^3) to O(n^2).
-            if (cb == lfs_dir_traverse_filter) {
+            if (filtering) {
                 continue;
             }
 
             // recurse into move
             stack[sp] = (struct lfs_dir_traverse){
-                .dir        = dir,
                 .off        = off,
                 .ptag       = ptag,
-                .attrs      = attrs,
+                .ai         = ai,
                 .attrcount  = attrcount,
                 .tmask      = tmask,
                 .ttag       = ttag,
                 .begin      = begin,
                 .end        = end,
                 .diff       = diff,
-                .cb         = cb,
-                .data       = data,
+                .moved      = moved,
+                .filtering  = filtering,
+                .from       = LFS_TRAVERSE_NONE,
                 .tag        = LFS_MKTAG(LFS_FROM_NOOP, 0, 0),
             };
             sp += 1;
 
             uint16_t fromid = lfs_tag_size(tag);
             uint16_t toid = lfs_tag_id(tag);
-            dir = buffer;
+            moved = true;
+            moveai = ai;
             off = 0;
             ptag = 0xffffffff;
-            attrs = NULL;
             attrcount = 0;
             tmask = LFS_MKTAG(0x600, 0x3ff, 0);
             ttag = LFS_MKTAG(LFS_TYPE_STRUCT, 0, 0);
@@ -1055,9 +1427,17 @@ popped:
             diff = toid-fromid+diff;
         } else if (lfs_tag_type3(tag) == LFS_FROM_USERATTRS) {
             for (unsigned i = 0; i < lfs_tag_size(tag); i++) {
-                const struct lfs_attr *a = buffer;
-                res = cb(data, LFS_MKTAG(LFS_TYPE_USERATTR + a[i].type,
-                        lfs_tag_id(tag) + diff, a[i].size), a[i].buffer);
+                uint8_t utype;
+                lfs_size_t usize;
+                const void *LFS_SINGLE LFS_UNCHECKED LFS_NULLABLE ubuffer = NULL;
+                lfs_attr_user(buffer, lfs_tag_size(tag), i,
+                        &utype, &usize, &ubuffer);
+                lfs_tag_t utag = LFS_MKTAG(LFS_TYPE_USERATTR + utype,
+                        lfs_tag_id(tag) + diff, usize);
+                res = filtering
+                        ? lfs_dir_traverse_filter(&stack[sp-1].tag,
+                            utag, ubuffer)
+                        : cb(lfs, data, utag, ubuffer);
                 if (res < 0) {
                     return res;
                 }
@@ -1067,7 +1447,10 @@ popped:
                 }
             }
         } else {
-            res = cb(data, tag + LFS_MKTAG(0, diff, 0), buffer);
+            lfs_tag_t ctag = tag + LFS_MKTAG(0, diff, 0);
+            res = filtering
+                    ? lfs_dir_traverse_filter(&stack[sp-1].tag, ctag, buffer)
+                    : cb(lfs, data, ctag, buffer);
             if (res < 0) {
                 return res;
             }
@@ -1081,22 +1464,30 @@ popped:
     if (sp > 0) {
         // pop from the stack and return, fortunately all pops share
         // a destination
-        dir         = stack[sp-1].dir;
         off         = stack[sp-1].off;
         ptag        = stack[sp-1].ptag;
-        attrs       = stack[sp-1].attrs;
+        ai          = stack[sp-1].ai;
         attrcount   = stack[sp-1].attrcount;
         tmask       = stack[sp-1].tmask;
         ttag        = stack[sp-1].ttag;
         begin       = stack[sp-1].begin;
         end         = stack[sp-1].end;
         diff        = stack[sp-1].diff;
-        cb          = stack[sp-1].cb;
-        data        = stack[sp-1].data;
+        moved       = stack[sp-1].moved;
+        filtering   = stack[sp-1].filtering;
+        from        = stack[sp-1].from;
         tag         = stack[sp-1].tag;
-        buffer      = stack[sp-1].buffer;
         disk        = stack[sp-1].disk;
         sp -= 1;
+        // (if, not ?: : a ?: of &disk and a void * makes a 0-byte wide
+        // pointer, which traps when made single again, safe-c-asks/03)
+        if (from == LFS_TRAVERSE_DISK) {
+            buffer = &disk;
+        } else if (from == LFS_TRAVERSE_ATTR) {
+            buffer = attrs[ai-1].buffer;
+        } else {
+            buffer = NULL;
+        }
         goto popped;
     } else {
         return res;
@@ -1104,10 +1495,36 @@ popped:
 }
 #endif
 
+// What lfs_dir_fetchmatch compares a matching tag with: a name
+// (lfs_dir_find_match) or a directory pair (lfs_fs_parent_match). Upstream
+// passes a callback and void *data; these are the only two callbacks, and a
+// typed pointer to each lets the name be a borrow.
+struct LFS_VIEW lfs_dir_find_match {
+    const void *LFS_SIZED_BY(size) name;
+    lfs_size_t size;
+};
+
+struct lfs_fs_parent_match {
+    lfs_block_t pair[2];
+};
+
+static int lfs_dir_find_match(lfs_t *lfs,
+        const struct lfs_dir_find_match *name,
+        lfs_tag_t tag, const struct lfs_diskoff *disk);
+#ifndef LFS_READONLY
+static int lfs_fs_parent_match(lfs_t *lfs,
+        const struct lfs_fs_parent_match *find,
+        lfs_tag_t tag, const struct lfs_diskoff *disk);
+#endif
+
 static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
         lfs_mdir_t *dir, const lfs_block_t pair[2],
-        lfs_tag_t fmask, lfs_tag_t ftag, uint16_t *id,
-        int (*cb)(void *data, lfs_tag_t tag, const void *buffer), void *data) {
+        lfs_tag_t fmask, lfs_tag_t ftag, uint16_t *LFS_NULLABLE id,
+        const struct lfs_dir_find_match *LFS_NULLABLE findname,
+        const struct lfs_fs_parent_match *LFS_NULLABLE findparent) {
+#ifdef LFS_READONLY
+    (void)findparent;
+#endif
     // we can find tag very efficiently during a fetch, since we're already
     // scanning the entire directory
     lfs_stag_t besttag = -1;
@@ -1166,7 +1583,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
             lfs_tag_t tag;
             off += lfs_tag_dsize(ptag);
             int err = lfs_bd_read(lfs,
-                    NULL, &lfs->rcache, lfs->cfg->block_size,
+                    NULL, &lfs->rcache, lfs_cfg(lfs)->block_size,
                     dir->pair[0], off, &tag, sizeof(tag));
             if (err) {
                 if (err == LFS_ERR_CORRUPT) {
@@ -1185,7 +1602,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
                 maybeerased = (lfs_tag_type2(ptag) == LFS_TYPE_CCRC);
                 break;
             // out of range?
-            } else if (off + lfs_tag_dsize(tag) > lfs->cfg->block_size) {
+            } else if (off + lfs_tag_dsize(tag) > lfs_cfg(lfs)->block_size) {
                 break;
             }
 
@@ -1195,7 +1612,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
                 // check the crc attr
                 uint32_t dcrc;
                 err = lfs_bd_read(lfs,
-                        NULL, &lfs->rcache, lfs->cfg->block_size,
+                        NULL, &lfs->rcache, lfs_cfg(lfs)->block_size,
                         dir->pair[0], off+sizeof(tag), &dcrc, sizeof(dcrc));
                 if (err) {
                     if (err == LFS_ERR_CORRUPT) {
@@ -1234,7 +1651,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
 
             // crc the entry first, hopefully leaving it in the cache
             err = lfs_bd_crc(lfs,
-                    NULL, &lfs->rcache, lfs->cfg->block_size,
+                    NULL, &lfs->rcache, lfs_cfg(lfs)->block_size,
                     dir->pair[0], off+sizeof(tag),
                     lfs_tag_dsize(tag)-sizeof(tag), &crc);
             if (err) {
@@ -1264,7 +1681,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
                 tempsplit = (lfs_tag_chunk(tag) & 1);
 
                 err = lfs_bd_read(lfs,
-                        NULL, &lfs->rcache, lfs->cfg->block_size,
+                        NULL, &lfs->rcache, lfs_cfg(lfs)->block_size,
                         dir->pair[0], off+sizeof(tag), &temptail, 8);
                 if (err) {
                     if (err == LFS_ERR_CORRUPT) {
@@ -1275,7 +1692,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
                 lfs_pair_fromle32(temptail);
             } else if (lfs_tag_type3(tag) == LFS_TYPE_FCRC) {
                 err = lfs_bd_read(lfs,
-                        NULL, &lfs->rcache, lfs->cfg->block_size,
+                        NULL, &lfs->rcache, lfs_cfg(lfs)->block_size,
                         dir->pair[0], off+sizeof(tag),
                         &fcrc, sizeof(fcrc));
                 if (err) {
@@ -1291,9 +1708,22 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
 
             // found a match for our fetcher?
             if ((fmask & tag) == (fmask & ftag)) {
-                LFS_ASSERT(cb != NULL);
-                int res = cb(data, tag, &(struct lfs_diskoff){
-                        dir->pair[0], off+sizeof(tag)});
+                const struct lfs_diskoff disk = {dir->pair[0], off+sizeof(tag)};
+                int res;
+                if (findname) {
+                    res = lfs_dir_find_match(lfs, findname, tag, &disk);
+#ifndef LFS_READONLY
+                } else if (findparent) {
+                    res = lfs_fs_parent_match(lfs, findparent, tag, &disk);
+#endif
+                } else {
+                    // upstream calls a NULL cb here (asserted unreachable)
+                    LFS_ASSERT(false);
+#ifdef __SAFE_C__
+                    __builtin_trap();
+#endif
+                    return LFS_ERR_INVAL;
+                }
                 if (res < 0) {
                     if (res == LFS_ERR_CORRUPT) {
                         break;
@@ -1327,7 +1757,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
 
         // did we end on a valid commit? we may have an erased block
         dir->erased = false;
-        if (maybeerased && dir->off % lfs->cfg->prog_size == 0) {
+        if (maybeerased && dir->off % lfs_cfg(lfs)->prog_size == 0) {
         #ifdef LFS_MULTIVERSION
             // note versions < lfs2.1 did not have fcrc tags, if
             // we're < lfs2.1 treat missing fcrc as erased data
@@ -1345,7 +1775,7 @@ static lfs_stag_t lfs_dir_fetchmatch(lfs_t *lfs,
                 // need a new erase
                 uint32_t fcrc_ = 0xffffffff;
                 int err = lfs_bd_crc(lfs,
-                        NULL, &lfs->rcache, lfs->cfg->block_size,
+                        NULL, &lfs->rcache, lfs_cfg(lfs)->block_size,
                         dir->pair[0], dir->off, fcrc.size, &fcrc_);
                 if (err && err != LFS_ERR_CORRUPT) {
                     return err;
@@ -1415,7 +1845,7 @@ static int lfs_dir_getinfo(lfs_t *lfs, lfs_mdir_t *dir,
         uint16_t id, struct lfs_info *info) {
     if (id == 0x3ff) {
         // special case for root
-        strcpy(info->name, "/");
+        memcpy(info->name, "/", sizeof("/"));
         info->type = LFS_TYPE_DIR;
         return 0;
     }
@@ -1445,17 +1875,9 @@ static int lfs_dir_getinfo(lfs_t *lfs, lfs_mdir_t *dir,
     return 0;
 }
 
-struct lfs_dir_find_match {
-    lfs_t *lfs;
-    const void *name;
-    lfs_size_t size;
-};
-
-static int lfs_dir_find_match(void *data,
-        lfs_tag_t tag, const void *buffer) {
-    struct lfs_dir_find_match *name = data;
-    lfs_t *lfs = name->lfs;
-    const struct lfs_diskoff *disk = buffer;
+static int lfs_dir_find_match(lfs_t *lfs,
+        const struct lfs_dir_find_match *name,
+        lfs_tag_t tag, const struct lfs_diskoff *disk) {
 
     // compare with disk
     lfs_size_t diff = lfs_min(name->size, lfs_tag_size(tag));
@@ -1475,16 +1897,18 @@ static int lfs_dir_find_match(void *data,
     return LFS_CMP_EQ;
 }
 
-// lfs_dir_find tries to set path and id even if file is not found
+// lfs_dir_find tries to set the name's offset (*off, which starts at 0) and
+// id even if file is not found
 //
 // returns:
 // - 0                  if file is found
 // - LFS_ERR_NOENT      if file or parent is not found
 // - LFS_ERR_NOTDIR     if parent is not a dir
 static lfs_stag_t lfs_dir_find(lfs_t *lfs, lfs_mdir_t *dir,
-        const char **path, uint16_t *id) {
+        const struct lfs_path *path, lfs_size_t *off,
+        uint16_t *LFS_NULLABLE id) {
     // we reduce path to a single name if we can find it
-    const char *name = *path;
+    lfs_size_t name = *off;
 
     // default to root dir
     lfs_stag_t tag = LFS_MKTAG(LFS_TYPE_DIR, 0x3ff, 0);
@@ -1492,7 +1916,7 @@ static lfs_stag_t lfs_dir_find(lfs_t *lfs, lfs_mdir_t *dir,
     dir->tail[1] = lfs->root[1];
 
     // empty paths are not allowed
-    if (*name == '\0') {
+    if (name == path->len) {
         return LFS_ERR_INVAL;
     }
 
@@ -1500,35 +1924,36 @@ static lfs_stag_t lfs_dir_find(lfs_t *lfs, lfs_mdir_t *dir,
 nextname:
         // skip slashes if we're a directory
         if (lfs_tag_type3(tag) == LFS_TYPE_DIR) {
-            name += strspn(name, "/");
+            name += lfs_path_span(path, name, true);
         }
-        lfs_size_t namelen = (lfs_size_t)strcspn(name, "/");
+        lfs_size_t namelen = lfs_path_namelen(path, name);
 
         // skip '.'
-        if (namelen == 1 && memcmp(name, ".", 1) == 0) {
+        if (namelen == 1 && memcmp(path->s + name, ".", 1) == 0) {
             name += namelen;
             goto nextname;
         }
 
         // error on unmatched '..', trying to go above root?
-        if (namelen == 2 && memcmp(name, "..", 2) == 0) {
+        if (namelen == 2 && memcmp(path->s + name, "..", 2) == 0) {
             return LFS_ERR_INVAL;
         }
 
         // skip if matched by '..' in name
-        const char *suffix = name + namelen;
+        lfs_size_t suffix = name + namelen;
         lfs_size_t sufflen;
         int depth = 1;
         while (true) {
-            suffix += strspn(suffix, "/");
-            sufflen = (lfs_size_t)strcspn(suffix, "/");
+            suffix += lfs_path_span(path, suffix, true);
+            sufflen = lfs_path_namelen(path, suffix);
             if (sufflen == 0) {
                 break;
             }
 
-            if (sufflen == 1 && memcmp(suffix, ".", 1) == 0) {
+            if (sufflen == 1 && memcmp(path->s + suffix, ".", 1) == 0) {
                 // noop
-            } else if (sufflen == 2 && memcmp(suffix, "..", 2) == 0) {
+            } else if (sufflen == 2
+                    && memcmp(path->s + suffix, "..", 2) == 0) {
                 depth -= 1;
                 if (depth == 0) {
                     name = suffix + sufflen;
@@ -1542,12 +1967,12 @@ nextname:
         }
 
         // found path
-        if (*name == '\0') {
+        if (name == path->len) {
             return tag;
         }
 
         // update what we've found so far
-        *path = name;
+        *off = name;
 
         // only continue if we're a directory
         if (lfs_tag_type3(tag) != LFS_TYPE_DIR) {
@@ -1570,8 +1995,8 @@ nextname:
                     LFS_MKTAG(0x780, 0, 0),
                     LFS_MKTAG(LFS_TYPE_NAME, 0, namelen),
                     id,
-                    lfs_dir_find_match, &(struct lfs_dir_find_match){
-                        lfs, name, namelen});
+                    &(struct lfs_dir_find_match){
+                        path->s + name, namelen}, NULL);
             if (tag < 0) {
                 return tag;
             }
@@ -1590,6 +2015,14 @@ nextname:
     }
 }
 
+// lfs_dir_find for a caller that needs only the tag
+static lfs_stag_t lfs_dir_findpath(lfs_t *lfs, lfs_mdir_t *dir,
+        const char *path, uint16_t *LFS_NULLABLE id) {
+    struct lfs_path p = lfs_path_view(path);
+    lfs_size_t off = 0;
+    return lfs_dir_find(lfs, dir, &p, &off, id);
+}
+
 // commit logic
 struct lfs_commit {
     lfs_block_t block;
@@ -1603,11 +2036,11 @@ struct lfs_commit {
 
 #ifndef LFS_READONLY
 static int lfs_dir_commitprog(lfs_t *lfs, struct lfs_commit *commit,
-        const void *buffer, lfs_size_t size) {
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
     int err = lfs_bd_prog(lfs,
             &lfs->pcache, &lfs->rcache, false,
             commit->block, commit->off ,
-            (const uint8_t*)buffer, size);
+            buffer, size);
     if (err) {
         return err;
     }
@@ -1620,7 +2053,7 @@ static int lfs_dir_commitprog(lfs_t *lfs, struct lfs_commit *commit,
 
 #ifndef LFS_READONLY
 static int lfs_dir_commitattr(lfs_t *lfs, struct lfs_commit *commit,
-        lfs_tag_t tag, const void *buffer) {
+        lfs_tag_t tag, const void *LFS_UNCHECKED LFS_NULLABLE buffer) {
     // check if we fit
     lfs_size_t dsize = lfs_tag_dsize(tag);
     if (commit->off + dsize > commit->end) {
@@ -1636,13 +2069,14 @@ static int lfs_dir_commitattr(lfs_t *lfs, struct lfs_commit *commit,
 
     if (!(tag & 0x80000000)) {
         // from memory
-        err = lfs_dir_commitprog(lfs, commit, buffer, dsize-sizeof(tag));
+        err = lfs_dir_commitprog(lfs, commit,
+                lfs_attr_bytes(buffer, dsize-sizeof(tag)), dsize-sizeof(tag));
         if (err) {
             return err;
         }
     } else {
         // from disk
-        const struct lfs_diskoff *disk = buffer;
+        const struct lfs_diskoff *disk = lfs_attr_disk(buffer);
         for (lfs_off_t i = 0; i < dsize-sizeof(tag); i++) {
             // rely on caching to make this efficient
             uint8_t dat;
@@ -1674,8 +2108,8 @@ static int lfs_dir_commitcrc(lfs_t *lfs, struct lfs_commit *commit) {
     // - 5-word crc with fcrc to check following prog (middle of block)
     // - 2-word crc with no following prog (end of block)
     const lfs_off_t end = lfs_alignup(
-            lfs_min(commit->off + 5*sizeof(uint32_t), lfs->cfg->block_size),
-            lfs->cfg->prog_size);
+            lfs_min(commit->off + 5*sizeof(uint32_t), lfs_cfg(lfs)->block_size),
+            lfs_cfg(lfs)->prog_size);
 
     lfs_off_t off1 = 0;
     uint32_t crc1 = 0;
@@ -1694,11 +2128,11 @@ static int lfs_dir_commitcrc(lfs_t *lfs, struct lfs_commit *commit) {
 
         // space for fcrc?
         uint8_t eperturb = (uint8_t)-1;
-        if (noff >= end && noff <= lfs->cfg->block_size - lfs->cfg->prog_size) {
+        if (noff >= end && noff <= lfs_cfg(lfs)->block_size - lfs_cfg(lfs)->prog_size) {
             // first read the leading byte, this always contains a bit
             // we can perturb to avoid writes that don't change the fcrc
             int err = lfs_bd_read(lfs,
-                    NULL, &lfs->rcache, lfs->cfg->prog_size,
+                    NULL, &lfs->rcache, lfs_cfg(lfs)->prog_size,
                     commit->block, noff, &eperturb, 1);
             if (err && err != LFS_ERR_CORRUPT) {
                 return err;
@@ -1715,11 +2149,11 @@ static int lfs_dir_commitcrc(lfs_t *lfs, struct lfs_commit *commit) {
                 // find the expected fcrc, don't bother avoiding a reread
                 // of the eperturb, it should still be in our cache
                 struct lfs_fcrc fcrc = {
-                    .size = lfs->cfg->prog_size,
+                    .size = lfs_cfg(lfs)->prog_size,
                     .crc = 0xffffffff
                 };
                 err = lfs_bd_crc(lfs,
-                        NULL, &lfs->rcache, lfs->cfg->prog_size,
+                        NULL, &lfs->rcache, lfs_cfg(lfs)->prog_size,
                         commit->block, noff, fcrc.size, &fcrc.crc);
                 if (err && err != LFS_ERR_CORRUPT) {
                     return err;
@@ -1768,7 +2202,7 @@ static int lfs_dir_commitcrc(lfs_t *lfs, struct lfs_commit *commit) {
 
         // manually flush here since we don't prog the padding, this confuses
         // the caching layer
-        if (noff >= end || noff >= lfs->pcache.off + lfs->cfg->cache_size) {
+        if (noff >= end || noff >= lfs->pcache.off + lfs_cfg(lfs)->cache_size) {
             // flush buffers
             int err = lfs_bd_sync(lfs, &lfs->pcache, &lfs->rcache, false);
             if (err) {
@@ -1838,8 +2272,8 @@ static int lfs_dir_alloc(lfs_t *lfs, lfs_mdir_t *dir) {
     // to make sure we don't immediately evict, align the new revision count
     // to our block_cycles modulus, see lfs_dir_compact for why our modulus
     // is tweaked this way
-    if (lfs->cfg->block_cycles > 0) {
-        dir->rev = lfs_alignup(dir->rev, ((lfs->cfg->block_cycles+1)|1));
+    if (lfs_cfg(lfs)->block_cycles > 0) {
+        dir->rev = lfs_alignup(dir->rev, ((lfs_cfg(lfs)->block_cycles+1)|1));
     }
 
     // set defaults
@@ -1859,7 +2293,10 @@ static int lfs_dir_alloc(lfs_t *lfs, lfs_mdir_t *dir) {
 #ifndef LFS_READONLY
 static int lfs_dir_drop(lfs_t *lfs, lfs_mdir_t *dir, lfs_mdir_t *tail) {
     // steal state
-    int err = lfs_dir_getgstate(lfs, tail, &lfs->gdelta);
+    // (through a copy, as LFS_PAIR_COPY)
+    lfs_gstate_t ggdelta = lfs->gdelta;
+    int err = lfs_dir_getgstate(lfs, tail, &ggdelta);
+    lfs->gdelta = ggdelta;
     if (err) {
         return err;
     }
@@ -1879,7 +2316,7 @@ static int lfs_dir_drop(lfs_t *lfs, lfs_mdir_t *dir, lfs_mdir_t *tail) {
 
 #ifndef LFS_READONLY
 static int lfs_dir_split(lfs_t *lfs,
-        lfs_mdir_t *dir, const struct lfs_mattr *attrs, int attrcount,
+        lfs_mdir_t *dir, const struct lfs_mattr *LFS_BIDI attrs, int attrcount,
         lfs_mdir_t *source, uint16_t split, uint16_t end) {
     // create tail metadata pair
     lfs_mdir_t tail;
@@ -1913,8 +2350,10 @@ static int lfs_dir_split(lfs_t *lfs,
 #endif
 
 #ifndef LFS_READONLY
-static int lfs_dir_commit_size(void *p, lfs_tag_t tag, const void *buffer) {
-    lfs_size_t *size = p;
+static int lfs_dir_commit_size(lfs_t *lfs, void *p,
+        lfs_tag_t tag, const void *LFS_UNCHECKED LFS_NULLABLE buffer) {
+    lfs_size_t *size = lfs_size_from_data(p);
+    (void)lfs;
     (void)buffer;
 
     *size += lfs_tag_dsize(tag);
@@ -1923,16 +2362,13 @@ static int lfs_dir_commit_size(void *p, lfs_tag_t tag, const void *buffer) {
 #endif
 
 #ifndef LFS_READONLY
-struct lfs_dir_commit_commit {
-    lfs_t *lfs;
-    struct lfs_commit *commit;
-};
+LFS_CB_DATA(lfs_commit, struct lfs_commit)
 #endif
 
 #ifndef LFS_READONLY
-static int lfs_dir_commit_commit(void *p, lfs_tag_t tag, const void *buffer) {
-    struct lfs_dir_commit_commit *commit = p;
-    return lfs_dir_commitattr(commit->lfs, commit->commit, tag, buffer);
+static int lfs_dir_commit_commit(lfs_t *lfs, void *p,
+        lfs_tag_t tag, const void *LFS_UNCHECKED LFS_NULLABLE buffer) {
+    return lfs_dir_commitattr(lfs, lfs_commit_from_data(p), tag, buffer);
 }
 #endif
 
@@ -1944,14 +2380,14 @@ static bool lfs_dir_needsrelocation(lfs_t *lfs, lfs_mdir_t *dir) {
     // 1. block_cycles = 1, which would prevent relocations from terminating
     // 2. block_cycles = 2n, which, due to aliasing, would only ever relocate
     //    one metadata block in the pair, effectively making this useless
-    return (lfs->cfg->block_cycles > 0
-            && ((dir->rev + 1) % ((lfs->cfg->block_cycles+1)|1) == 0));
+    return (lfs_cfg(lfs)->block_cycles > 0
+            && ((dir->rev + 1) % ((lfs_cfg(lfs)->block_cycles+1)|1) == 0));
 }
 #endif
 
 #ifndef LFS_READONLY
 static int lfs_dir_compact(lfs_t *lfs,
-        lfs_mdir_t *dir, const struct lfs_mattr *attrs, int attrcount,
+        lfs_mdir_t *dir, const struct lfs_mattr *LFS_BIDI attrs, int attrcount,
         lfs_mdir_t *source, uint16_t begin, uint16_t end) {
     // save some state in case block is bad
     bool relocated = false;
@@ -1988,8 +2424,8 @@ static int lfs_dir_compact(lfs_t *lfs,
                 .crc = 0xffffffff,
 
                 .begin = 0,
-                .end = (lfs->cfg->metadata_max ?
-                    lfs->cfg->metadata_max : lfs->cfg->block_size) - 8,
+                .end = (lfs_cfg(lfs)->metadata_max ?
+                    lfs_cfg(lfs)->metadata_max : lfs_cfg(lfs)->block_size) - 8,
             };
 
             // erase block to write to
@@ -2019,8 +2455,7 @@ static int lfs_dir_compact(lfs_t *lfs,
                     LFS_MKTAG(0x400, 0x3ff, 0),
                     LFS_MKTAG(LFS_TYPE_NAME, 0, 0),
                     begin, end, -begin,
-                    lfs_dir_commit_commit, &(struct lfs_dir_commit_commit){
-                        lfs, &commit});
+                    lfs_dir_commit_commit, lfs_commit_to_data(&commit));
             if (err) {
                 if (err == LFS_ERR_CORRUPT) {
                     goto relocate;
@@ -2080,7 +2515,7 @@ static int lfs_dir_compact(lfs_t *lfs,
             }
 
             // successful compaction, swap dir pair to indicate most recent
-            LFS_ASSERT(commit.off % lfs->cfg->prog_size == 0);
+            LFS_ASSERT(commit.off % lfs_cfg(lfs)->prog_size == 0);
             lfs_pair_swap(dir->pair);
             dir->count = end - begin;
             dir->off = commit.off;
@@ -2124,7 +2559,7 @@ relocate:
 
 #ifndef LFS_READONLY
 static int lfs_dir_splittingcompact(lfs_t *lfs, lfs_mdir_t *dir,
-        const struct lfs_mattr *attrs, int attrcount,
+        const struct lfs_mattr *LFS_BIDI attrs, int attrcount,
         lfs_mdir_t *source, uint16_t begin, uint16_t end) {
     while (true) {
         // find size of first split, we do this by halving the split until
@@ -2157,15 +2592,15 @@ static int lfs_dir_splittingcompact(lfs_t *lfs, lfs_mdir_t *dir,
             // And we cap at half a block to avoid degenerate cases with
             // nearly-full metadata blocks.
             //
-            lfs_size_t metadata_max = (lfs->cfg->metadata_max)
-                    ? lfs->cfg->metadata_max
-                    : lfs->cfg->block_size;
+            lfs_size_t metadata_max = (lfs_cfg(lfs)->metadata_max)
+                    ? lfs_cfg(lfs)->metadata_max
+                    : lfs_cfg(lfs)->block_size;
             if (end - split < 0xff
                     && size <= lfs_min(
                         metadata_max - 40,
                         lfs_alignup(
                             metadata_max/2,
-                            lfs->cfg->prog_size))) {
+                            lfs_cfg(lfs)->prog_size))) {
                 break;
             }
 
@@ -2234,8 +2669,8 @@ static int lfs_dir_splittingcompact(lfs_t *lfs, lfs_mdir_t *dir,
 #ifndef LFS_READONLY
 static int lfs_dir_relocatingcommit(lfs_t *lfs, lfs_mdir_t *dir,
         const lfs_block_t pair[2],
-        const struct lfs_mattr *attrs, int attrcount,
-        lfs_mdir_t *pdir) {
+        const struct lfs_mattr *LFS_BIDI attrs, int attrcount,
+        lfs_mdir_t *LFS_NULLABLE pdir) {
     int state = 0;
 
     // calculate changes to the directory
@@ -2248,8 +2683,8 @@ static int lfs_dir_relocatingcommit(lfs_t *lfs, lfs_mdir_t *dir,
             dir->count -= 1;
             hasdelete = true;
         } else if (lfs_tag_type1(attrs[i].tag) == LFS_TYPE_TAIL) {
-            dir->tail[0] = ((lfs_block_t*)attrs[i].buffer)[0];
-            dir->tail[1] = ((lfs_block_t*)attrs[i].buffer)[1];
+            memcpy(dir->tail, lfs_attr_bytes(attrs[i].buffer, sizeof(dir->tail)),
+                    sizeof(dir->tail));
             dir->split = (lfs_tag_chunk(attrs[i].tag) & 1);
             lfs_pair_fromle32(dir->tail);
         }
@@ -2258,6 +2693,11 @@ static int lfs_dir_relocatingcommit(lfs_t *lfs, lfs_mdir_t *dir,
     // should we actually drop the directory block?
     if (hasdelete && dir->count == 0) {
         LFS_ASSERT(pdir);
+#ifdef __SAFE_C__
+        if (!pdir) {
+            __builtin_trap();
+        }
+#endif
         int err = lfs_fs_pred(lfs, dir->pair, pdir);
         if (err && err != LFS_ERR_NOENT) {
             return err;
@@ -2278,8 +2718,8 @@ static int lfs_dir_relocatingcommit(lfs_t *lfs, lfs_mdir_t *dir,
             .crc = 0xffffffff,
 
             .begin = dir->off,
-            .end = (lfs->cfg->metadata_max ?
-                lfs->cfg->metadata_max : lfs->cfg->block_size) - 8,
+            .end = (lfs_cfg(lfs)->metadata_max ?
+                lfs_cfg(lfs)->metadata_max : lfs_cfg(lfs)->block_size) - 8,
         };
 
         // traverse attrs that need to be written out
@@ -2287,8 +2727,7 @@ static int lfs_dir_relocatingcommit(lfs_t *lfs, lfs_mdir_t *dir,
         int err = lfs_dir_traverse(lfs,
                 dir, dir->off, dir->etag, attrs, attrcount,
                 0, 0, 0, 0, 0,
-                lfs_dir_commit_commit, &(struct lfs_dir_commit_commit){
-                    lfs, &commit});
+                lfs_dir_commit_commit, lfs_commit_to_data(&commit));
         lfs_pair_fromle32(dir->tail);
         if (err) {
             if (err == LFS_ERR_NOSPC || err == LFS_ERR_CORRUPT) {
@@ -2331,7 +2770,7 @@ static int lfs_dir_relocatingcommit(lfs_t *lfs, lfs_mdir_t *dir,
         }
 
         // successful commit, update dir
-        LFS_ASSERT(commit.off % lfs->cfg->prog_size == 0);
+        LFS_ASSERT(commit.off % lfs_cfg(lfs)->prog_size == 0);
         dir->off = commit.off;
         dir->etag = commit.ptag;
         // and update gstate
@@ -2362,7 +2801,9 @@ fixmlist:;
     // we need to copy the pair so they don't get clobbered if we refetch
     // our mdir.
     lfs_block_t oldpair[2] = {pair[0], pair[1]};
-    for (struct lfs_mlist *d = lfs->mlist; d; d = d->next) {
+    struct lfs_anchor anchor = {0};
+    for (struct lfs_mlist *LFS_NULLABLE d = lfs_mlist_at(&anchor, lfs->mlist);
+            d; d = lfs_mlist_at(&anchor, d->next)) {
         if (lfs_pair_cmp(d->m.pair, oldpair) == 0) {
             d->m = *dir;
             if (d->m.pair != pair) {
@@ -2376,13 +2817,13 @@ fixmlist:;
                             d->id > lfs_tag_id(attrs[i].tag)) {
                         d->id -= 1;
                         if (d->type == LFS_TYPE_DIR) {
-                            ((lfs_dir_t*)d)->pos -= 1;
+                            lfs_mlist_dir(d)->pos -= 1;
                         }
                     } else if (lfs_tag_type3(attrs[i].tag) == LFS_TYPE_CREATE &&
                             d->id >= lfs_tag_id(attrs[i].tag)) {
                         d->id += 1;
                         if (d->type == LFS_TYPE_DIR) {
-                            ((lfs_dir_t*)d)->pos += 1;
+                            lfs_mlist_dir(d)->pos += 1;
                         }
                     }
                 }
@@ -2407,13 +2848,16 @@ fixmlist:;
 
 #ifndef LFS_READONLY
 static int lfs_dir_orphaningcommit(lfs_t *lfs, lfs_mdir_t *dir,
-        const struct lfs_mattr *attrs, int attrcount) {
+        const struct lfs_mattr *LFS_BIDI attrs, int attrcount) {
     // check for any inline files that aren't RAM backed and
     // forcefully evict them, needed for filesystem consistency
-    for (lfs_file_t *f = (lfs_file_t*)lfs->mlist; f; f = f->next) {
+    struct lfs_anchor anchor = {0};
+    for (lfs_file_t *LFS_NULLABLE f =
+                lfs_mlist_file(lfs_mlist_at(&anchor, lfs->mlist));
+            f; f = lfs_file_at(&anchor, f->next)) {
         if (dir != &f->m && lfs_pair_cmp(f->m.pair, dir->pair) == 0 &&
                 f->type == LFS_TYPE_REG && (f->flags & LFS_F_INLINE) &&
-                f->ctz.size > lfs->cfg->cache_size) {
+                f->ctz.size > lfs_cfg(lfs)->cache_size) {
             int err = lfs_file_outline(lfs, f);
             if (err) {
                 return err;
@@ -2448,7 +2892,10 @@ static int lfs_dir_orphaningcommit(lfs_t *lfs, lfs_mdir_t *dir,
     // need to drop?
     if (state == LFS_OK_DROPPED) {
         // steal state
-        int err = lfs_dir_getgstate(lfs, dir, &lfs->gdelta);
+        // (through a copy, as LFS_PAIR_COPY)
+        lfs_gstate_t ggdelta = lfs->gdelta;
+        int err = lfs_dir_getgstate(lfs, dir, &ggdelta);
+        lfs->gdelta = ggdelta;
         if (err) {
             return err;
         }
@@ -2484,16 +2931,18 @@ static int lfs_dir_orphaningcommit(lfs_t *lfs, lfs_mdir_t *dir,
         }
 
         // update internally tracked dirs
-        for (struct lfs_mlist *d = lfs->mlist; d; d = d->next) {
+        struct lfs_anchor anchor = {0};
+    for (struct lfs_mlist *LFS_NULLABLE d = lfs_mlist_at(&anchor, lfs->mlist);
+            d; d = lfs_mlist_at(&anchor, d->next)) {
             if (lfs_pair_cmp(lpair, d->m.pair) == 0) {
                 d->m.pair[0] = ldir.pair[0];
                 d->m.pair[1] = ldir.pair[1];
             }
 
             if (d->type == LFS_TYPE_DIR &&
-                    lfs_pair_cmp(lpair, ((lfs_dir_t*)d)->head) == 0) {
-                ((lfs_dir_t*)d)->head[0] = ldir.pair[0];
-                ((lfs_dir_t*)d)->head[1] = ldir.pair[1];
+                    lfs_pair_cmp(lpair, lfs_mlist_dir(d)->head) == 0) {
+                lfs_mlist_dir(d)->head[0] = ldir.pair[0];
+                lfs_mlist_dir(d)->head[1] = ldir.pair[1];
             }
         }
 
@@ -2600,7 +3049,7 @@ static int lfs_dir_orphaningcommit(lfs_t *lfs, lfs_mdir_t *dir,
 
 #ifndef LFS_READONLY
 static int lfs_dir_commit(lfs_t *lfs, lfs_mdir_t *dir,
-        const struct lfs_mattr *attrs, int attrcount) {
+        const struct lfs_mattr *LFS_BIDI attrs, int attrcount) {
     int orphans = lfs_dir_orphaningcommit(lfs, dir, attrs, attrcount);
     if (orphans < 0) {
         return orphans;
@@ -2632,14 +3081,16 @@ static int lfs_mkdir_(lfs_t *lfs, const char *path) {
 
     struct lfs_mlist cwd;
     cwd.next = lfs->mlist;
+    struct lfs_path p = lfs_path_view(path);
+    lfs_size_t off = 0;
     uint16_t id;
-    err = lfs_dir_find(lfs, &cwd.m, &path, &id);
-    if (!(err == LFS_ERR_NOENT && lfs_path_islast(path))) {
+    err = lfs_dir_find(lfs, &cwd.m, &p, &off, &id);
+    if (!(err == LFS_ERR_NOENT && lfs_path_islast(&p, off))) {
         return (err < 0) ? err : LFS_ERR_EXIST;
     }
 
     // check that name fits
-    lfs_size_t nlen = lfs_path_namelen(path);
+    lfs_size_t nlen = lfs_path_namelen(&p, off);
     if (nlen > lfs->name_max) {
         return LFS_ERR_NAMETOOLONG;
     }
@@ -2684,7 +3135,7 @@ static int lfs_mkdir_(lfs_t *lfs, const char *path) {
         // ourselves into littlefs to catch this
         cwd.type = 0;
         cwd.id = 0;
-        lfs->mlist = &cwd;
+        lfs_mlist_push(lfs, &cwd);
 
         lfs_pair_tole32(dir.pair);
         err = lfs_dir_commit(lfs, &pred, LFS_MKATTRS(
@@ -2706,7 +3157,7 @@ static int lfs_mkdir_(lfs_t *lfs, const char *path) {
     lfs_pair_tole32(dir.pair);
     err = lfs_dir_commit(lfs, &cwd.m, LFS_MKATTRS(
             {LFS_MKTAG(LFS_TYPE_CREATE, id, 0), NULL},
-            {LFS_MKTAG(LFS_TYPE_DIR, id, nlen), path},
+            {LFS_MKTAG(LFS_TYPE_DIR, id, nlen), p.s + off},
             {LFS_MKTAG(LFS_TYPE_DIRSTRUCT, id, 8), dir.pair},
             {LFS_MKTAG_IF(!cwd.m.split,
                 LFS_TYPE_SOFTTAIL, 0x3ff, 8), dir.pair}));
@@ -2720,7 +3171,7 @@ static int lfs_mkdir_(lfs_t *lfs, const char *path) {
 #endif
 
 static int lfs_dir_open_(lfs_t *lfs, lfs_dir_t *dir, const char *path) {
-    lfs_stag_t tag = lfs_dir_find(lfs, &dir->m, &path, NULL);
+    lfs_stag_t tag = lfs_dir_findpath(lfs, &dir->m, path, NULL);
     if (tag < 0) {
         return tag;
     }
@@ -2758,14 +3209,14 @@ static int lfs_dir_open_(lfs_t *lfs, lfs_dir_t *dir, const char *path) {
 
     // add to list of mdirs
     dir->type = LFS_TYPE_DIR;
-    lfs_mlist_append(lfs, (struct lfs_mlist *)dir);
+    lfs_mlist_append(lfs, lfs_dir_mlist(dir));
 
     return 0;
 }
 
 static int lfs_dir_close_(lfs_t *lfs, lfs_dir_t *dir) {
     // remove from list of mdirs
-    lfs_mlist_remove(lfs, (struct lfs_mlist *)dir);
+    lfs_mlist_remove(lfs, lfs_dir_mlist(dir));
 
     return 0;
 }
@@ -2776,12 +3227,12 @@ static int lfs_dir_read_(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info) {
     // special offset for '.' and '..'
     if (dir->pos == 0) {
         info->type = LFS_TYPE_DIR;
-        strcpy(info->name, ".");
+        memcpy(info->name, ".", sizeof("."));
         dir->pos += 1;
         return true;
     } else if (dir->pos == 1) {
         info->type = LFS_TYPE_DIR;
-        strcpy(info->name, "..");
+        memcpy(info->name, "..", sizeof(".."));
         dir->pos += 1;
         return true;
     }
@@ -2873,7 +3324,7 @@ static int lfs_dir_rewind_(lfs_t *lfs, lfs_dir_t *dir) {
 /// File index list operations ///
 static int lfs_ctz_index(lfs_t *lfs, lfs_off_t *off) {
     lfs_off_t size = *off;
-    lfs_off_t b = lfs->cfg->block_size - 2*4;
+    lfs_off_t b = lfs_cfg(lfs)->block_size - 2*4;
     lfs_off_t i = size / b;
     if (i == 0) {
         return 0;
@@ -2884,10 +3335,12 @@ static int lfs_ctz_index(lfs_t *lfs, lfs_off_t *off) {
     return i;
 }
 
-static int lfs_ctz_find(lfs_t *lfs,
-        const lfs_cache_t *pcache, lfs_cache_t *rcache,
+static int lfs_ctz_find(lfs_t *LFS_UNCHECKED ulfs,
+        const lfs_cache_t *LFS_NULLABLE pcache, lfs_cache_t *rcache,
         lfs_block_t head, lfs_size_t size,
         lfs_size_t pos, lfs_block_t *block, lfs_off_t *off) {
+    lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     if (size == 0) {
         *block = LFS_BLOCK_NULL;
         *off = 0;
@@ -2919,10 +3372,12 @@ static int lfs_ctz_find(lfs_t *lfs,
 }
 
 #ifndef LFS_READONLY
-static int lfs_ctz_extend(lfs_t *lfs,
+static int lfs_ctz_extend(lfs_t *LFS_UNCHECKED ulfs,
         lfs_cache_t *pcache, lfs_cache_t *rcache,
         lfs_block_t head, lfs_size_t size,
         lfs_block_t *block, lfs_off_t *off) {
+    lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     while (true) {
         // go ahead and grab a block
         lfs_block_t nblock;
@@ -2951,7 +3406,7 @@ static int lfs_ctz_extend(lfs_t *lfs,
             noff = noff + 1;
 
             // just copy out the last block if it is incomplete
-            if (noff != lfs->cfg->block_size) {
+            if (noff != lfs_cfg(lfs)->block_size) {
                 for (lfs_off_t i = 0; i < noff; i++) {
                     uint8_t data;
                     err = lfs_bd_read(lfs,
@@ -3018,10 +3473,12 @@ relocate:
 }
 #endif
 
-static int lfs_ctz_traverse(lfs_t *lfs,
-        const lfs_cache_t *pcache, lfs_cache_t *rcache,
+static int lfs_ctz_traverse(lfs_t *LFS_UNCHECKED ulfs,
+        const lfs_cache_t *LFS_NULLABLE pcache, lfs_cache_t *rcache,
         lfs_block_t head, lfs_size_t size,
         int (*cb)(void*, lfs_block_t), void *data) {
+    lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
     if (size == 0) {
         return 0;
     }
@@ -3084,18 +3541,20 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
     file->flags = flags;
     file->pos = 0;
     file->off = 0;
-    file->cache.buffer = NULL;
+    lfs_cache_init(&file->cache, NULL, NULL, 0);
 
     // allocate entry for file if it doesn't exist
-    lfs_stag_t tag = lfs_dir_find(lfs, &file->m, &path, &file->id);
-    if (tag < 0 && !(tag == LFS_ERR_NOENT && lfs_path_islast(path))) {
+    struct lfs_path p = lfs_path_view(path);
+    lfs_size_t off = 0;
+    lfs_stag_t tag = lfs_dir_find(lfs, &file->m, &p, &off, &file->id);
+    if (tag < 0 && !(tag == LFS_ERR_NOENT && lfs_path_islast(&p, off))) {
         err = tag;
         goto cleanup;
     }
 
     // get id, add to list of mdirs to catch update changes
     file->type = LFS_TYPE_REG;
-    lfs_mlist_append(lfs, (struct lfs_mlist *)file);
+    lfs_mlist_append(lfs, lfs_file_mlist(file));
 
 #ifdef LFS_READONLY
     if (tag == LFS_ERR_NOENT) {
@@ -3109,13 +3568,13 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
         }
 
         // don't allow trailing slashes
-        if (lfs_path_isdir(path)) {
+        if (lfs_path_isdir(&p, off)) {
             err = LFS_ERR_NOTDIR;
             goto cleanup;
         }
 
         // check that name fits
-        lfs_size_t nlen = lfs_path_namelen(path);
+        lfs_size_t nlen = lfs_path_namelen(&p, off);
         if (nlen > lfs->name_max) {
             err = LFS_ERR_NAMETOOLONG;
             goto cleanup;
@@ -3124,7 +3583,7 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
         // get next slot and create entry to remember name
         err = lfs_dir_commit(lfs, &file->m, LFS_MKATTRS(
                 {LFS_MKTAG(LFS_TYPE_CREATE, file->id, 0), NULL},
-                {LFS_MKTAG(LFS_TYPE_REG, file->id, nlen), path},
+                {LFS_MKTAG(LFS_TYPE_REG, file->id, nlen), p.s + off},
                 {LFS_MKTAG(LFS_TYPE_INLINESTRUCT, file->id, 0), NULL}));
 
         // it may happen that the file name doesn't fit in the metadata blocks, e.g., a 256 byte file name will
@@ -3160,14 +3619,14 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
     }
 
     // fetch attrs
-    for (unsigned i = 0; i < file->cfg->attr_count; i++) {
+    for (unsigned i = 0; i < lfs_fcfg(file)->attr_count; i++) {
         // if opened for read / read-write operations
         if ((file->flags & LFS_O_RDONLY) == LFS_O_RDONLY) {
             lfs_stag_t res = lfs_dir_get(lfs, &file->m,
                     LFS_MKTAG(0x7ff, 0x3ff, 0),
-                    LFS_MKTAG(LFS_TYPE_USERATTR + file->cfg->attrs[i].type,
-                        file->id, file->cfg->attrs[i].size),
-                        file->cfg->attrs[i].buffer);
+                    LFS_MKTAG(LFS_TYPE_USERATTR + lfs_file_attr(file, i)->type,
+                        file->id, lfs_file_attr(file, i)->size),
+                        lfs_file_attr(file, i)->buffer);
             if (res < 0 && res != LFS_ERR_NOENT) {
                 err = res;
                 goto cleanup;
@@ -3177,7 +3636,7 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
 #ifndef LFS_READONLY
         // if opened for write / read-write operations
         if ((file->flags & LFS_O_WRONLY) == LFS_O_WRONLY) {
-            if (file->cfg->attrs[i].size > lfs->attr_max) {
+            if (lfs_file_attr(file, i)->size > lfs->attr_max) {
                 err = LFS_ERR_NOSPC;
                 goto cleanup;
             }
@@ -3188,10 +3647,13 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
     }
 
     // allocate buffer if needed
-    if (file->cfg->buffer) {
-        file->cache.buffer = file->cfg->buffer;
+    if (lfs_fcfg(file)->buffer) {
+        lfs_cache_init(&file->cache, NULL,
+                lfs_file_cfg_buffer(lfs_fcfg(file), lfs_cfg(lfs)->cache_size),
+                lfs_cfg(lfs)->cache_size);
     } else {
-        file->cache.buffer = lfs_malloc(lfs->cfg->cache_size);
+        lfs_cache_init(&file->cache, lfs_malloc_bytes(lfs_cfg(lfs)->cache_size),
+                NULL, lfs_cfg(lfs)->cache_size);
         if (!file->cache.buffer) {
             err = LFS_ERR_NOMEM;
             goto cleanup;
@@ -3208,7 +3670,7 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
         file->flags |= LFS_F_INLINE;
         file->cache.block = file->ctz.head;
         file->cache.off = 0;
-        file->cache.size = lfs->cfg->cache_size;
+        file->cache.size = lfs_cfg(lfs)->cache_size;
 
         // don't always read (may be new/trunc file)
         if (file->ctz.size > 0) {
@@ -3216,7 +3678,7 @@ static int lfs_file_opencfg_(lfs_t *lfs, lfs_file_t *file,
                     LFS_MKTAG(0x700, 0x3ff, 0),
                     LFS_MKTAG(LFS_TYPE_STRUCT, file->id,
                         lfs_min(file->cache.size, 0x3fe)),
-                    file->cache.buffer);
+                    lfs_cache_buf(&file->cache));
             if (res < 0) {
                 err = res;
                 goto cleanup;
@@ -3254,11 +3716,11 @@ static int lfs_file_close_(lfs_t *lfs, lfs_file_t *file) {
 #endif
 
     // remove from list of mdirs
-    lfs_mlist_remove(lfs, (struct lfs_mlist*)file);
+    lfs_mlist_remove(lfs, lfs_file_mlist(file));
 
     // clean up memory
-    if (!file->cfg->buffer) {
-        lfs_free(file->cache.buffer);
+    if (!lfs_fcfg(file)->buffer) {
+        lfs_free(LFS_TAKE(file->cache.alloc));
     }
 
     return err;
@@ -3317,7 +3779,7 @@ static int lfs_file_relocate(lfs_t *lfs, lfs_file_t *file) {
         }
 
         // copy over new state of file
-        memcpy(file->cache.buffer, lfs->pcache.buffer, lfs->cfg->cache_size);
+        memcpy(lfs_cache_buf(&file->cache), lfs_cache_buf(&lfs->pcache), lfs_cfg(lfs)->cache_size);
         file->cache.block = lfs->pcache.block;
         file->cache.off = lfs->pcache.off;
         file->cache.size = lfs->pcache.size;
@@ -3369,7 +3831,13 @@ static int lfs_file_flush(lfs_t *lfs, lfs_file_t *file) {
                 .ctz.size = file->ctz.size,
                 .flags = LFS_O_RDONLY,
                 .pos = file->pos,
-                .cache = lfs->rcache,
+                // (the read cache's fields, sharing its buffer; not its alloc,
+                // which stays lfs->rcache's)
+                .cache.block = lfs->rcache.block,
+                .cache.off = lfs->rcache.off,
+                .cache.size = lfs->rcache.size,
+                .cache.buffer_size = lfs->rcache.buffer_size,
+                .cache.buffer = lfs->rcache.buffer,
             };
             lfs_cache_drop(lfs, &lfs->rcache);
 
@@ -3379,11 +3847,13 @@ static int lfs_file_flush(lfs_t *lfs, lfs_file_t *file) {
                 uint8_t data;
                 lfs_ssize_t res = lfs_file_flushedread(lfs, &orig, &data, 1);
                 if (res < 0) {
+                    (void)LFS_TAKE(orig.cache.alloc);
                     return res;
                 }
 
                 res = lfs_file_flushedwrite(lfs, file, &data, 1);
                 if (res < 0) {
+                    (void)LFS_TAKE(orig.cache.alloc);
                     return res;
                 }
 
@@ -3401,6 +3871,7 @@ static int lfs_file_flush(lfs_t *lfs, lfs_file_t *file) {
                     if (err == LFS_ERR_CORRUPT) {
                         goto relocate;
                     }
+                    (void)LFS_TAKE(orig.cache.alloc);
                     return err;
                 }
 
@@ -3410,9 +3881,12 @@ relocate:
                 LFS_DEBUG("Bad block at 0x%"PRIx32, file->block);
                 err = lfs_file_relocate(lfs, file);
                 if (err) {
+                    (void)LFS_TAKE(orig.cache.alloc);
                     return err;
                 }
             }
+            // orig never owns a buffer (its cache shares lfs->rcache's)
+            (void)LFS_TAKE(orig.cache.alloc);
         } else {
             file->pos = lfs_max(file->pos, file->ctz.size);
         }
@@ -3451,7 +3925,7 @@ static int lfs_file_sync_(lfs_t *lfs, lfs_file_t *file) {
 
         // update dir entry
         uint16_t type;
-        const void *buffer;
+        const void *LFS_SINGLE LFS_UNCHECKED buffer;
         lfs_size_t size;
         struct lfs_ctz ctz;
         if (file->flags & LFS_F_INLINE) {
@@ -3473,7 +3947,7 @@ static int lfs_file_sync_(lfs_t *lfs, lfs_file_t *file) {
         err = lfs_dir_commit(lfs, &file->m, LFS_MKATTRS(
                 {LFS_MKTAG(type, file->id, size), buffer},
                 {LFS_MKTAG(LFS_FROM_USERATTRS, file->id,
-                    file->cfg->attr_count), file->cfg->attrs}));
+                    lfs_fcfg(file)->attr_count), lfs_file_userattrs(file)}));
         if (err) {
             file->flags |= LFS_F_ERRED;
             return err;
@@ -3483,7 +3957,10 @@ static int lfs_file_sync_(lfs_t *lfs, lfs_file_t *file) {
     }
 
     // mark any other file handles as dirty + desync
-    for (lfs_file_t *f = (lfs_file_t*)lfs->mlist; f; f = f->next) {
+    struct lfs_anchor anchor = {0};
+    for (lfs_file_t *LFS_NULLABLE f =
+                lfs_mlist_file(lfs_mlist_at(&anchor, lfs->mlist));
+            f; f = lfs_file_at(&anchor, f->next)) {
         if (file != f
                 && f->type == LFS_TYPE_REG
                 && lfs_pair_cmp(f->m.pair, file->m.pair) == 0
@@ -3497,9 +3974,13 @@ static int lfs_file_sync_(lfs_t *lfs, lfs_file_t *file) {
 }
 #endif
 
-static lfs_ssize_t lfs_file_flushedread(lfs_t *lfs, lfs_file_t *file,
-        void *buffer, lfs_size_t size) {
-    uint8_t *data = buffer;
+// (lfs _Unchecked as in lfs_cache_drop: lfs_file_truncate_ reads into
+// lfs->rcache's buffer, as upstream does; the read goes through file->cache)
+static lfs_ssize_t lfs_file_flushedread(lfs_t *LFS_UNCHECKED ulfs,
+        lfs_file_t *file, void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    lfs_t *lfs;
+    LFS_UNSAFE { lfs = ulfs; }
+    uint8_t *data = lfs_bytes(buffer, size);
     lfs_size_t nsize = size;
 
     if (file->pos >= file->ctz.size) {
@@ -3507,13 +3988,13 @@ static lfs_ssize_t lfs_file_flushedread(lfs_t *lfs, lfs_file_t *file,
         return 0;
     }
 
-    size = lfs_min(size, file->ctz.size - file->pos);
-    nsize = size;
+    lfs_size_t rsize = lfs_min(size, file->ctz.size - file->pos);
+    nsize = rsize;
 
     while (nsize > 0) {
         // check if we need a new block
         if (!(file->flags & LFS_F_READING) ||
-                file->off == lfs->cfg->block_size) {
+                file->off == lfs_cfg(lfs)->block_size) {
             if (!(file->flags & LFS_F_INLINE)) {
                 int err = lfs_ctz_find(lfs, NULL, &file->cache,
                         file->ctz.head, file->ctz.size,
@@ -3530,10 +4011,10 @@ static lfs_ssize_t lfs_file_flushedread(lfs_t *lfs, lfs_file_t *file,
         }
 
         // read as much as we can in current block
-        lfs_size_t diff = lfs_min(nsize, lfs->cfg->block_size - file->off);
+        lfs_size_t diff = lfs_min(nsize, lfs_cfg(lfs)->block_size - file->off);
         if (file->flags & LFS_F_INLINE) {
             int err = lfs_dir_getread(lfs, &file->m,
-                    NULL, &file->cache, lfs->cfg->block_size,
+                    NULL, &file->cache, lfs_cfg(lfs)->block_size,
                     LFS_MKTAG(0xfff, 0x1ff, 0),
                     LFS_MKTAG(LFS_TYPE_INLINESTRUCT, file->id, 0),
                     file->off, data, diff);
@@ -3542,7 +4023,7 @@ static lfs_ssize_t lfs_file_flushedread(lfs_t *lfs, lfs_file_t *file,
             }
         } else {
             int err = lfs_bd_read(lfs,
-                    NULL, &file->cache, lfs->cfg->block_size,
+                    NULL, &file->cache, lfs_cfg(lfs)->block_size,
                     file->block, file->off, data, diff);
             if (err) {
                 return err;
@@ -3555,11 +4036,11 @@ static lfs_ssize_t lfs_file_flushedread(lfs_t *lfs, lfs_file_t *file,
         nsize -= diff;
     }
 
-    return size;
+    return rsize;
 }
 
 static lfs_ssize_t lfs_file_read_(lfs_t *lfs, lfs_file_t *file,
-        void *buffer, lfs_size_t size) {
+        void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
     LFS_ASSERT((file->flags & LFS_O_RDONLY) == LFS_O_RDONLY);
 
 #ifndef LFS_READONLY
@@ -3578,8 +4059,8 @@ static lfs_ssize_t lfs_file_read_(lfs_t *lfs, lfs_file_t *file,
 
 #ifndef LFS_READONLY
 static lfs_ssize_t lfs_file_flushedwrite(lfs_t *lfs, lfs_file_t *file,
-        const void *buffer, lfs_size_t size) {
-    const uint8_t *data = buffer;
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    const uint8_t *data = lfs_cbytes(buffer, size);
     lfs_size_t nsize = size;
 
     if ((file->flags & LFS_F_INLINE) &&
@@ -3595,7 +4076,7 @@ static lfs_ssize_t lfs_file_flushedwrite(lfs_t *lfs, lfs_file_t *file,
     while (nsize > 0) {
         // check if we need a new block
         if (!(file->flags & LFS_F_WRITING) ||
-                file->off == lfs->cfg->block_size) {
+                file->off == lfs_cfg(lfs)->block_size) {
             if (!(file->flags & LFS_F_INLINE)) {
                 if (!(file->flags & LFS_F_WRITING) && file->pos > 0) {
                     // find out which block we're extending from
@@ -3629,7 +4110,7 @@ static lfs_ssize_t lfs_file_flushedwrite(lfs_t *lfs, lfs_file_t *file,
         }
 
         // program as much as we can in current block
-        lfs_size_t diff = lfs_min(nsize, lfs->cfg->block_size - file->off);
+        lfs_size_t diff = lfs_min(nsize, lfs_cfg(lfs)->block_size - file->off);
         while (true) {
             int err = lfs_bd_prog(lfs, &file->cache, &lfs->rcache, true,
                     file->block, file->off, data, diff);
@@ -3662,7 +4143,7 @@ relocate:
 }
 
 static lfs_ssize_t lfs_file_write_(lfs_t *lfs, lfs_file_t *file,
-        const void *buffer, lfs_size_t size) {
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
     LFS_ASSERT((file->flags & LFS_O_WRONLY) == LFS_O_WRONLY);
 
     if (file->flags & LFS_F_READING) {
@@ -3733,7 +4214,7 @@ static lfs_soff_t lfs_file_seek_(lfs_t *lfs, lfs_file_t *file,
     // if we're only reading and our new offset is still in the file's cache
     // we can avoid flushing and needing to reread the data
     if ((file->flags & LFS_F_READING)
-            && file->off != lfs->cfg->block_size) {
+            && file->off != lfs_cfg(lfs)->block_size) {
         int oindex = lfs_ctz_index(lfs, &(lfs_off_t){file->pos});
         lfs_off_t noff = npos;
         int nindex = lfs_ctz_index(lfs, &noff);
@@ -3779,7 +4260,7 @@ static int lfs_file_truncate_(lfs_t *lfs, lfs_file_t *file, lfs_off_t size) {
             // read our data into rcache temporarily
             lfs_cache_drop(lfs, &lfs->rcache);
             res = lfs_file_flushedread(lfs, file,
-                    lfs->rcache.buffer, size);
+                    lfs_cache_buf(&lfs->rcache), size);
             if (res < 0) {
                 return (int)res;
             }
@@ -3789,8 +4270,8 @@ static int lfs_file_truncate_(lfs_t *lfs, lfs_file_t *file, lfs_off_t size) {
             file->flags |= LFS_F_DIRTY | LFS_F_READING | LFS_F_INLINE;
             file->cache.block = file->ctz.head;
             file->cache.off = 0;
-            file->cache.size = lfs->cfg->cache_size;
-            memcpy(file->cache.buffer, lfs->rcache.buffer, size);
+            file->cache.size = lfs_cfg(lfs)->cache_size;
+            memcpy(lfs_cache_buf(&file->cache), lfs_cache_buf(&lfs->rcache), size);
 
         } else {
             // need to flush since directly changing metadata
@@ -3870,13 +4351,15 @@ static lfs_soff_t lfs_file_size_(lfs_t *lfs, lfs_file_t *file) {
 /// General fs operations ///
 static int lfs_stat_(lfs_t *lfs, const char *path, struct lfs_info *info) {
     lfs_mdir_t cwd;
-    lfs_stag_t tag = lfs_dir_find(lfs, &cwd, &path, NULL);
+    struct lfs_path p = lfs_path_view(path);
+    lfs_size_t off = 0;
+    lfs_stag_t tag = lfs_dir_find(lfs, &cwd, &p, &off, NULL);
     if (tag < 0) {
         return (int)tag;
     }
 
-    // only allow trailing slashes on dirs
-    if (strchr(path, '/') != NULL
+    // only allow trailing slashes on dirs (a '/' at or after the name)
+    if (lfs_path_isdir(&p, off)
             && lfs_tag_type3(tag) != LFS_TYPE_DIR) {
         return LFS_ERR_NOTDIR;
     }
@@ -3893,7 +4376,7 @@ static int lfs_remove_(lfs_t *lfs, const char *path) {
     }
 
     lfs_mdir_t cwd;
-    lfs_stag_t tag = lfs_dir_find(lfs, &cwd, &path, NULL);
+    lfs_stag_t tag = lfs_dir_findpath(lfs, &cwd, path, NULL);
     if (tag < 0 || lfs_tag_id(tag) == 0x3ff) {
         return (tag < 0) ? (int)tag : LFS_ERR_INVAL;
     }
@@ -3929,7 +4412,7 @@ static int lfs_remove_(lfs_t *lfs, const char *path) {
         // commit (if predecessor is child)
         dir.type = 0;
         dir.id = 0;
-        lfs->mlist = &dir;
+        lfs_mlist_push(lfs, &dir);
     }
 
     // delete the entry
@@ -3975,7 +4458,7 @@ static int lfs_rename_(lfs_t *lfs, const char *oldpath, const char *newpath) {
 
     // find old entry
     lfs_mdir_t oldcwd;
-    lfs_stag_t oldtag = lfs_dir_find(lfs, &oldcwd, &oldpath, NULL);
+    lfs_stag_t oldtag = lfs_dir_findpath(lfs, &oldcwd, oldpath, NULL);
     if (oldtag < 0 || lfs_tag_id(oldtag) == 0x3ff) {
         return (oldtag < 0) ? (int)oldtag : LFS_ERR_INVAL;
     }
@@ -3983,9 +4466,11 @@ static int lfs_rename_(lfs_t *lfs, const char *oldpath, const char *newpath) {
     // find new entry
     lfs_mdir_t newcwd;
     uint16_t newid;
-    lfs_stag_t prevtag = lfs_dir_find(lfs, &newcwd, &newpath, &newid);
+    struct lfs_path np = lfs_path_view(newpath);
+    lfs_size_t noff = 0;
+    lfs_stag_t prevtag = lfs_dir_find(lfs, &newcwd, &np, &noff, &newid);
     if ((prevtag < 0 || lfs_tag_id(prevtag) == 0x3ff) &&
-            !(prevtag == LFS_ERR_NOENT && lfs_path_islast(newpath))) {
+            !(prevtag == LFS_ERR_NOENT && lfs_path_islast(&np, noff))) {
         return (prevtag < 0) ? (int)prevtag : LFS_ERR_INVAL;
     }
 
@@ -3997,13 +4482,13 @@ static int lfs_rename_(lfs_t *lfs, const char *oldpath, const char *newpath) {
     prevdir.next = lfs->mlist;
     if (prevtag == LFS_ERR_NOENT) {
         // if we're a file, don't allow trailing slashes
-        if (lfs_path_isdir(newpath)
+        if (lfs_path_isdir(&np, noff)
                 && lfs_tag_type3(oldtag) != LFS_TYPE_DIR) {
             return LFS_ERR_NOTDIR;
         }
 
         // check that name fits
-        lfs_size_t nlen = lfs_path_namelen(newpath);
+        lfs_size_t nlen = lfs_path_namelen(&np, noff);
         if (nlen > lfs->name_max) {
             return LFS_ERR_NAMETOOLONG;
         }
@@ -4051,7 +4536,7 @@ static int lfs_rename_(lfs_t *lfs, const char *oldpath, const char *newpath) {
         // commit (if predecessor is child)
         prevdir.type = 0;
         prevdir.id = 0;
-        lfs->mlist = &prevdir;
+        lfs_mlist_push(lfs, &prevdir);
     }
 
     if (!samepair) {
@@ -4064,7 +4549,7 @@ static int lfs_rename_(lfs_t *lfs, const char *oldpath, const char *newpath) {
                 LFS_TYPE_DELETE, newid, 0), NULL},
             {LFS_MKTAG(LFS_TYPE_CREATE, newid, 0), NULL},
             {LFS_MKTAG(lfs_tag_type3(oldtag),
-                newid, lfs_path_namelen(newpath)), newpath},
+                newid, lfs_path_namelen(&np, noff)), np.s + noff},
             {LFS_MKTAG(LFS_FROM_MOVE, newid, lfs_tag_id(oldtag)), &oldcwd},
             {LFS_MKTAG_IF(samepair,
                 LFS_TYPE_DELETE, newoldid, 0), NULL}));
@@ -4113,9 +4598,9 @@ static int lfs_rename_(lfs_t *lfs, const char *oldpath, const char *newpath) {
 #endif
 
 static lfs_ssize_t lfs_getattr_(lfs_t *lfs, const char *path,
-        uint8_t type, void *buffer, lfs_size_t size) {
+        uint8_t type, void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
     lfs_mdir_t cwd;
-    lfs_stag_t tag = lfs_dir_find(lfs, &cwd, &path, NULL);
+    lfs_stag_t tag = lfs_dir_findpath(lfs, &cwd, path, NULL);
     if (tag < 0) {
         return tag;
     }
@@ -4124,7 +4609,7 @@ static lfs_ssize_t lfs_getattr_(lfs_t *lfs, const char *path,
     if (id == 0x3ff) {
         // special case for root
         id = 0;
-        int err = lfs_dir_fetch(lfs, &cwd, lfs->root);
+        int err = lfs_dir_fetch(lfs, &cwd, LFS_PAIR_COPY(lfs->root));
         if (err) {
             return err;
         }
@@ -4147,9 +4632,10 @@ static lfs_ssize_t lfs_getattr_(lfs_t *lfs, const char *path,
 
 #ifndef LFS_READONLY
 static int lfs_commitattr(lfs_t *lfs, const char *path,
-        uint8_t type, const void *buffer, lfs_size_t size) {
+        uint8_t type, const void *LFS_NULLABLE LFS_SIZED_BY_OR_NULL(size) buffer,
+        lfs_size_t size) {
     lfs_mdir_t cwd;
-    lfs_stag_t tag = lfs_dir_find(lfs, &cwd, &path, NULL);
+    lfs_stag_t tag = lfs_dir_findpath(lfs, &cwd, path, NULL);
     if (tag < 0) {
         return tag;
     }
@@ -4158,20 +4644,23 @@ static int lfs_commitattr(lfs_t *lfs, const char *path,
     if (id == 0x3ff) {
         // special case for root
         id = 0;
-        int err = lfs_dir_fetch(lfs, &cwd, lfs->root);
+        int err = lfs_dir_fetch(lfs, &cwd, LFS_PAIR_COPY(lfs->root));
         if (err) {
             return err;
         }
     }
 
+    // a 0-byte buffer is passed as NULL: no byte of it is read, and Safe C
+    // cannot make a one-element pointer from a 0-byte one (safe-c-asks/03)
     return lfs_dir_commit(lfs, &cwd, LFS_MKATTRS(
-            {LFS_MKTAG(LFS_TYPE_USERATTR + type, id, size), buffer}));
+            {LFS_MKTAG(LFS_TYPE_USERATTR + type, id, size),
+                (size == 0) ? NULL : buffer}));
 }
 #endif
 
 #ifndef LFS_READONLY
 static int lfs_setattr_(lfs_t *lfs, const char *path,
-        uint8_t type, const void *buffer, lfs_size_t size) {
+        uint8_t type, const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
     if (size > lfs->attr_max) {
         return LFS_ERR_NOSPC;
     }
@@ -4210,10 +4699,10 @@ static int lfs_init(lfs_t *lfs, const struct lfs_config *cfg) {
 
 #ifdef LFS_MULTIVERSION
     // this driver only supports minor version < current minor version
-    LFS_ASSERT(!lfs->cfg->disk_version || (
-            (0xffff & (lfs->cfg->disk_version >> 16))
+    LFS_ASSERT(!lfs_cfg(lfs)->disk_version || (
+            (0xffff & (lfs_cfg(lfs)->disk_version >> 16))
                     == LFS_DISK_VERSION_MAJOR
-                && (0xffff & (lfs->cfg->disk_version >> 0))
+                && (0xffff & (lfs_cfg(lfs)->disk_version >> 0))
                     <= LFS_DISK_VERSION_MINOR));
 #endif
 
@@ -4224,31 +4713,31 @@ static int lfs_init(lfs_t *lfs, const struct lfs_config *cfg) {
     LFS_ASSERT((bool)0x80000000);
 
     // check that the required io functions are provided
-    LFS_ASSERT(lfs->cfg->read != NULL);
+    LFS_ASSERT(lfs_cfg(lfs)->read != NULL);
 #ifndef LFS_READONLY
-    LFS_ASSERT(lfs->cfg->prog != NULL);
-    LFS_ASSERT(lfs->cfg->erase != NULL);
-    LFS_ASSERT(lfs->cfg->sync != NULL);
+    LFS_ASSERT(lfs_cfg(lfs)->prog != NULL);
+    LFS_ASSERT(lfs_cfg(lfs)->erase != NULL);
+    LFS_ASSERT(lfs_cfg(lfs)->sync != NULL);
 #endif
 
     // validate that the lfs-cfg sizes were initiated properly before
     // performing any arithmetic logics with them
-    LFS_ASSERT(lfs->cfg->read_size != 0);
-    LFS_ASSERT(lfs->cfg->prog_size != 0);
-    LFS_ASSERT(lfs->cfg->cache_size != 0);
+    LFS_ASSERT(lfs_cfg(lfs)->read_size != 0);
+    LFS_ASSERT(lfs_cfg(lfs)->prog_size != 0);
+    LFS_ASSERT(lfs_cfg(lfs)->cache_size != 0);
 
     // check that block size is a multiple of cache size is a multiple
     // of prog and read sizes
-    LFS_ASSERT(lfs->cfg->cache_size % lfs->cfg->read_size == 0);
-    LFS_ASSERT(lfs->cfg->cache_size % lfs->cfg->prog_size == 0);
-    LFS_ASSERT(lfs->cfg->block_size % lfs->cfg->cache_size == 0);
+    LFS_ASSERT(lfs_cfg(lfs)->cache_size % lfs_cfg(lfs)->read_size == 0);
+    LFS_ASSERT(lfs_cfg(lfs)->cache_size % lfs_cfg(lfs)->prog_size == 0);
+    LFS_ASSERT(lfs_cfg(lfs)->block_size % lfs_cfg(lfs)->cache_size == 0);
 
     // check that the block size is large enough to fit all ctz pointers
-    LFS_ASSERT(lfs->cfg->block_size >= 128);
+    LFS_ASSERT(lfs_cfg(lfs)->block_size >= 128);
     // this is the exact calculation for all ctz pointers, if this fails
     // and the simpler assert above does not, math must be broken
-    LFS_ASSERT(4*lfs_npw2(0xffffffff / (lfs->cfg->block_size-2*4))
-            <= lfs->cfg->block_size);
+    LFS_ASSERT(4*lfs_npw2(0xffffffff / (lfs_cfg(lfs)->block_size-2*4))
+            <= lfs_cfg(lfs)->block_size);
 
     // block_cycles = 0 is no longer supported.
     //
@@ -4256,31 +4745,34 @@ static int lfs_init(lfs_t *lfs, const struct lfs_config *cfg) {
     // metadata logs as a part of wear leveling. Suggested values are in the
     // range of 100-1000, or set block_cycles to -1 to disable block-level
     // wear-leveling.
-    LFS_ASSERT(lfs->cfg->block_cycles != 0);
+    LFS_ASSERT(lfs_cfg(lfs)->block_cycles != 0);
 
     // check that compact_thresh makes sense
     //
     // metadata can't be compacted below block_size/2, and metadata can't
     // exceed a block_size
-    LFS_ASSERT(lfs->cfg->compact_thresh == 0
-            || lfs->cfg->compact_thresh >= lfs->cfg->block_size/2);
-    LFS_ASSERT(lfs->cfg->compact_thresh == (lfs_size_t)-1
-            || lfs->cfg->compact_thresh <= lfs->cfg->block_size);
+    LFS_ASSERT(lfs_cfg(lfs)->compact_thresh == 0
+            || lfs_cfg(lfs)->compact_thresh >= lfs_cfg(lfs)->block_size/2);
+    LFS_ASSERT(lfs_cfg(lfs)->compact_thresh == (lfs_size_t)-1
+            || lfs_cfg(lfs)->compact_thresh <= lfs_cfg(lfs)->block_size);
 
     // check that metadata_max is a multiple of read_size and prog_size,
     // and a factor of the block_size
-    LFS_ASSERT(!lfs->cfg->metadata_max
-            || lfs->cfg->metadata_max % lfs->cfg->read_size == 0);
-    LFS_ASSERT(!lfs->cfg->metadata_max
-            || lfs->cfg->metadata_max % lfs->cfg->prog_size == 0);
-    LFS_ASSERT(!lfs->cfg->metadata_max
-            || lfs->cfg->block_size % lfs->cfg->metadata_max == 0);
+    LFS_ASSERT(!lfs_cfg(lfs)->metadata_max
+            || lfs_cfg(lfs)->metadata_max % lfs_cfg(lfs)->read_size == 0);
+    LFS_ASSERT(!lfs_cfg(lfs)->metadata_max
+            || lfs_cfg(lfs)->metadata_max % lfs_cfg(lfs)->prog_size == 0);
+    LFS_ASSERT(!lfs_cfg(lfs)->metadata_max
+            || lfs_cfg(lfs)->block_size % lfs_cfg(lfs)->metadata_max == 0);
 
     // setup read cache
-    if (lfs->cfg->read_buffer) {
-        lfs->rcache.buffer = lfs->cfg->read_buffer;
+    if (lfs_cfg(lfs)->read_buffer) {
+        lfs_cache_init(&lfs->rcache, NULL,
+                lfs_static_bytes(lfs_cfg(lfs)->read_buffer, lfs_cfg(lfs)->cache_size),
+                lfs_cfg(lfs)->cache_size);
     } else {
-        lfs->rcache.buffer = lfs_malloc(lfs->cfg->cache_size);
+        lfs_cache_init(&lfs->rcache, lfs_malloc_bytes(lfs_cfg(lfs)->cache_size),
+                NULL, lfs_cfg(lfs)->cache_size);
         if (!lfs->rcache.buffer) {
             err = LFS_ERR_NOMEM;
             goto cleanup;
@@ -4288,10 +4780,13 @@ static int lfs_init(lfs_t *lfs, const struct lfs_config *cfg) {
     }
 
     // setup program cache
-    if (lfs->cfg->prog_buffer) {
-        lfs->pcache.buffer = lfs->cfg->prog_buffer;
+    if (lfs_cfg(lfs)->prog_buffer) {
+        lfs_cache_init(&lfs->pcache, NULL,
+                lfs_static_bytes(lfs_cfg(lfs)->prog_buffer, lfs_cfg(lfs)->cache_size),
+                lfs_cfg(lfs)->cache_size);
     } else {
-        lfs->pcache.buffer = lfs_malloc(lfs->cfg->cache_size);
+        lfs_cache_init(&lfs->pcache, lfs_malloc_bytes(lfs_cfg(lfs)->cache_size),
+                NULL, lfs_cfg(lfs)->cache_size);
         if (!lfs->pcache.buffer) {
             err = LFS_ERR_NOMEM;
             goto cleanup;
@@ -4304,11 +4799,16 @@ static int lfs_init(lfs_t *lfs, const struct lfs_config *cfg) {
 
     // setup lookahead buffer, note mount finishes initializing this after
     // we establish a decent pseudo-random seed
-    LFS_ASSERT(lfs->cfg->lookahead_size > 0);
-    if (lfs->cfg->lookahead_buffer) {
-        lfs->lookahead.buffer = lfs->cfg->lookahead_buffer;
+    LFS_ASSERT(lfs_cfg(lfs)->lookahead_size > 0);
+    if (lfs_cfg(lfs)->lookahead_buffer) {
+        lfs_lookahead_init(&lfs->lookahead, NULL,
+                lfs_static_bytes(lfs_cfg(lfs)->lookahead_buffer,
+                    lfs_cfg(lfs)->lookahead_size),
+                lfs_cfg(lfs)->lookahead_size);
     } else {
-        lfs->lookahead.buffer = lfs_malloc(lfs->cfg->lookahead_size);
+        lfs_lookahead_init(&lfs->lookahead,
+                lfs_malloc_bytes(lfs_cfg(lfs)->lookahead_size),
+                NULL, lfs_cfg(lfs)->lookahead_size);
         if (!lfs->lookahead.buffer) {
             err = LFS_ERR_NOMEM;
             goto cleanup;
@@ -4316,45 +4816,45 @@ static int lfs_init(lfs_t *lfs, const struct lfs_config *cfg) {
     }
 
     // check that the size limits are sane
-    LFS_ASSERT(lfs->cfg->name_max <= LFS_NAME_MAX);
-    lfs->name_max = lfs->cfg->name_max;
+    LFS_ASSERT(lfs_cfg(lfs)->name_max <= LFS_NAME_MAX);
+    lfs->name_max = lfs_cfg(lfs)->name_max;
     if (!lfs->name_max) {
         lfs->name_max = LFS_NAME_MAX;
     }
 
-    LFS_ASSERT(lfs->cfg->file_max <= LFS_FILE_MAX);
-    lfs->file_max = lfs->cfg->file_max;
+    LFS_ASSERT(lfs_cfg(lfs)->file_max <= LFS_FILE_MAX);
+    lfs->file_max = lfs_cfg(lfs)->file_max;
     if (!lfs->file_max) {
         lfs->file_max = LFS_FILE_MAX;
     }
 
-    LFS_ASSERT(lfs->cfg->attr_max <= LFS_ATTR_MAX);
-    lfs->attr_max = lfs->cfg->attr_max;
+    LFS_ASSERT(lfs_cfg(lfs)->attr_max <= LFS_ATTR_MAX);
+    lfs->attr_max = lfs_cfg(lfs)->attr_max;
     if (!lfs->attr_max) {
         lfs->attr_max = LFS_ATTR_MAX;
     }
 
-    LFS_ASSERT(lfs->cfg->metadata_max <= lfs->cfg->block_size);
+    LFS_ASSERT(lfs_cfg(lfs)->metadata_max <= lfs_cfg(lfs)->block_size);
 
-    LFS_ASSERT(lfs->cfg->inline_max == (lfs_size_t)-1
-            || lfs->cfg->inline_max <= lfs->cfg->cache_size);
-    LFS_ASSERT(lfs->cfg->inline_max == (lfs_size_t)-1
-            || lfs->cfg->inline_max <= lfs->attr_max);
-    LFS_ASSERT(lfs->cfg->inline_max == (lfs_size_t)-1
-            || lfs->cfg->inline_max <= ((lfs->cfg->metadata_max)
-                ? lfs->cfg->metadata_max
-                : lfs->cfg->block_size)/8);
-    lfs->inline_max = lfs->cfg->inline_max;
+    LFS_ASSERT(lfs_cfg(lfs)->inline_max == (lfs_size_t)-1
+            || lfs_cfg(lfs)->inline_max <= lfs_cfg(lfs)->cache_size);
+    LFS_ASSERT(lfs_cfg(lfs)->inline_max == (lfs_size_t)-1
+            || lfs_cfg(lfs)->inline_max <= lfs->attr_max);
+    LFS_ASSERT(lfs_cfg(lfs)->inline_max == (lfs_size_t)-1
+            || lfs_cfg(lfs)->inline_max <= ((lfs_cfg(lfs)->metadata_max)
+                ? lfs_cfg(lfs)->metadata_max
+                : lfs_cfg(lfs)->block_size)/8);
+    lfs->inline_max = lfs_cfg(lfs)->inline_max;
     if (lfs->inline_max == (lfs_size_t)-1) {
         lfs->inline_max = 0;
     } else if (lfs->inline_max == 0) {
         lfs->inline_max = lfs_min(
-                lfs->cfg->cache_size,
+                lfs_cfg(lfs)->cache_size,
                 lfs_min(
                     lfs->attr_max,
-                    ((lfs->cfg->metadata_max)
-                        ? lfs->cfg->metadata_max
-                        : lfs->cfg->block_size)/8));
+                    ((lfs_cfg(lfs)->metadata_max)
+                        ? lfs_cfg(lfs)->metadata_max
+                        : lfs_cfg(lfs)->block_size)/8));
     }
 
     // setup default state
@@ -4378,16 +4878,16 @@ cleanup:
 
 static int lfs_deinit(lfs_t *lfs) {
     // free allocated memory
-    if (!lfs->cfg->read_buffer) {
-        lfs_free(lfs->rcache.buffer);
+    if (!lfs_cfg(lfs)->read_buffer) {
+        lfs_free(LFS_TAKE(lfs->rcache.alloc));
     }
 
-    if (!lfs->cfg->prog_buffer) {
-        lfs_free(lfs->pcache.buffer);
+    if (!lfs_cfg(lfs)->prog_buffer) {
+        lfs_free(LFS_TAKE(lfs->pcache.alloc));
     }
 
-    if (!lfs->cfg->lookahead_buffer) {
-        lfs_free(lfs->lookahead.buffer);
+    if (!lfs_cfg(lfs)->lookahead_buffer) {
+        lfs_free(LFS_TAKE(lfs->lookahead.alloc));
     }
 
     return 0;
@@ -4407,9 +4907,9 @@ static int lfs_format_(lfs_t *lfs, const struct lfs_config *cfg) {
         LFS_ASSERT(cfg->block_count != 0);
 
         // create free lookahead
-        memset(lfs->lookahead.buffer, 0, lfs->cfg->lookahead_size);
+        memset(lfs_lookahead_buf(lfs), 0, lfs_cfg(lfs)->lookahead_size);
         lfs->lookahead.start = 0;
-        lfs->lookahead.size = lfs_min(8*lfs->cfg->lookahead_size,
+        lfs->lookahead.size = lfs_min(8*lfs_cfg(lfs)->lookahead_size,
                 lfs->block_count);
         lfs->lookahead.next = 0;
         lfs_alloc_ckpoint(lfs);
@@ -4424,7 +4924,7 @@ static int lfs_format_(lfs_t *lfs, const struct lfs_config *cfg) {
         // write one superblock
         lfs_superblock_t superblock = {
             .version     = lfs_fs_disk_version(lfs),
-            .block_size  = lfs->cfg->block_size,
+            .block_size  = lfs_cfg(lfs)->block_size,
             .block_count = lfs->block_count,
             .name_max    = lfs->name_max,
             .file_max    = lfs->file_max,
@@ -4444,7 +4944,7 @@ static int lfs_format_(lfs_t *lfs, const struct lfs_config *cfg) {
         // force compaction to prevent accidentally mounting any
         // older version of littlefs that may live on disk
         root.erased = false;
-        err = lfs_dir_commit(lfs, &root, NULL, 0);
+        err = lfs_dir_commit(lfs, &root, LFS_NOATTRS, 0);
         if (err) {
             goto cleanup;
         }
@@ -4511,8 +5011,8 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                 LFS_MKTAG(0x7ff, 0x3ff, 0),
                 LFS_MKTAG(LFS_TYPE_SUPERBLOCK, 0, 8),
                 NULL,
-                lfs_dir_find_match, &(struct lfs_dir_find_match){
-                    lfs, "littlefs", 8});
+                &(struct lfs_dir_find_match){
+                    "littlefs", 8}, NULL);
         if (tag < 0) {
             err = tag;
             goto cleanup;
@@ -4605,26 +5105,29 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
             }
 
             // this is where we get the block_count from disk if block_count=0
-            if (lfs->cfg->block_count
-                    && superblock.block_count != lfs->cfg->block_count) {
+            if (lfs_cfg(lfs)->block_count
+                    && superblock.block_count != lfs_cfg(lfs)->block_count) {
                 LFS_ERROR("Invalid block count (%"PRIu32" != %"PRIu32")",
-                        superblock.block_count, lfs->cfg->block_count);
+                        superblock.block_count, lfs_cfg(lfs)->block_count);
                 err = LFS_ERR_INVAL;
                 goto cleanup;
             }
 
             lfs->block_count = superblock.block_count;
 
-            if (superblock.block_size != lfs->cfg->block_size) {
+            if (superblock.block_size != lfs_cfg(lfs)->block_size) {
                 LFS_ERROR("Invalid block size (%"PRIu32" != %"PRIu32")",
-                        superblock.block_size, lfs->cfg->block_size);
+                        superblock.block_size, lfs_cfg(lfs)->block_size);
                 err = LFS_ERR_INVAL;
                 goto cleanup;
             }
         }
 
         // has gstate?
-        err = lfs_dir_getgstate(lfs, &dir, &lfs->gstate);
+        // (through a copy, as LFS_PAIR_COPY)
+        lfs_gstate_t ggstate = lfs->gstate;
+        err = lfs_dir_getgstate(lfs, &dir, &ggstate);
+        lfs->gstate = ggstate;
         if (err) {
             goto cleanup;
         }
@@ -4668,7 +5171,7 @@ static int lfs_fs_stat_(lfs_t *lfs, struct lfs_fsinfo *fsinfo) {
     } else {
         // fetch the superblock
         lfs_mdir_t dir;
-        int err = lfs_dir_fetch(lfs, &dir, lfs->root);
+        int err = lfs_dir_fetch(lfs, &dir, LFS_PAIR_COPY(lfs->root));
         if (err) {
             return err;
         }
@@ -4687,7 +5190,7 @@ static int lfs_fs_stat_(lfs_t *lfs, struct lfs_fsinfo *fsinfo) {
     }
 
     // filesystem geometry
-    fsinfo->block_size = lfs->cfg->block_size;
+    fsinfo->block_size = lfs_cfg(lfs)->block_size;
     fsinfo->block_count = lfs->block_count;
 
     // other on-disk configuration, we cache all of these for internal use
@@ -4698,9 +5201,13 @@ static int lfs_fs_stat_(lfs_t *lfs, struct lfs_fsinfo *fsinfo) {
     return 0;
 }
 
-int lfs_fs_traverse_(lfs_t *lfs,
+// (lfs _Unchecked as in lfs_cache_drop: lfs_alloc_scan passes lfs itself as
+// the callback's data, which lfs_alloc_lookahead uses as upstream does)
+int lfs_fs_traverse_(lfs_t *LFS_UNCHECKED ulfs,
         int (*cb)(void *data, lfs_block_t block), void *data,
         bool includeorphans) {
+    struct lfs_anchor lfsanchor = {0};
+    lfs_t *lfs = lfs_at(&lfsanchor, ulfs);
     // iterate over metadata pairs
     lfs_mdir_t dir = {.tail = {0, 1}};
 
@@ -4762,8 +5269,9 @@ int lfs_fs_traverse_(lfs_t *lfs,
                 }
             } else if (includeorphans &&
                     lfs_tag_type3(tag) == LFS_TYPE_DIRSTRUCT) {
+                // a dirstruct is a block pair, read into ctz as head, size
                 for (int i = 0; i < 2; i++) {
-                    err = cb(data, (&ctz.head)[i]);
+                    err = cb(data, (i == 0) ? ctz.head : ctz.size);
                     if (err) {
                         return err;
                     }
@@ -4774,7 +5282,10 @@ int lfs_fs_traverse_(lfs_t *lfs,
 
 #ifndef LFS_READONLY
     // iterate over any open files
-    for (lfs_file_t *f = (lfs_file_t*)lfs->mlist; f; f = f->next) {
+    struct lfs_anchor anchor = {0};
+    for (lfs_file_t *LFS_NULLABLE f =
+                lfs_mlist_file(lfs_mlist_at(&anchor, lfs->mlist));
+            f; f = lfs_file_at(&anchor, f->next)) {
         if (f->type != LFS_TYPE_REG) {
             continue;
         }
@@ -4834,23 +5345,14 @@ static int lfs_fs_pred(lfs_t *lfs,
 #endif
 
 #ifndef LFS_READONLY
-struct lfs_fs_parent_match {
-    lfs_t *lfs;
-    const lfs_block_t pair[2];
-};
-#endif
-
-#ifndef LFS_READONLY
-static int lfs_fs_parent_match(void *data,
-        lfs_tag_t tag, const void *buffer) {
-    struct lfs_fs_parent_match *find = data;
-    lfs_t *lfs = find->lfs;
-    const struct lfs_diskoff *disk = buffer;
+static int lfs_fs_parent_match(lfs_t *lfs,
+        const struct lfs_fs_parent_match *find,
+        lfs_tag_t tag, const struct lfs_diskoff *disk) {
     (void)tag;
 
     lfs_block_t child[2];
     int err = lfs_bd_read(lfs,
-            &lfs->pcache, &lfs->rcache, lfs->cfg->block_size,
+            &lfs->pcache, &lfs->rcache, lfs_cfg(lfs)->block_size,
             disk->block, disk->off, &child, sizeof(child));
     if (err) {
         return err;
@@ -4883,8 +5385,7 @@ static lfs_stag_t lfs_fs_parent(lfs_t *lfs, const lfs_block_t pair[2],
                 LFS_MKTAG(0x7ff, 0, 0x3ff),
                 LFS_MKTAG(LFS_TYPE_DIRSTRUCT, 0, 8),
                 NULL,
-                lfs_fs_parent_match, &(struct lfs_fs_parent_match){
-                    lfs, {pair[0], pair[1]}});
+                NULL, &(struct lfs_fs_parent_match){{pair[0], pair[1]}});
         if (tag && tag != LFS_ERR_NOENT) {
             return tag;
         }
@@ -4912,12 +5413,13 @@ static int lfs_fs_preporphans(lfs_t *lfs, int8_t orphans) {
 #endif
 
 #ifndef LFS_READONLY
-static void lfs_fs_prepmove(lfs_t *lfs,
-        uint16_t id, const lfs_block_t pair[2]) {
+static void lfs_fs_prepmove(lfs_t *lfs, uint16_t id,
+        const lfs_block_t *LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(2) pair) {
     lfs->gstate.tag = ((lfs->gstate.tag & ~LFS_MKTAG(0x7ff, 0x3ff, 0)) |
             ((id != 0x3ff) ? LFS_MKTAG(LFS_TYPE_DELETE, id, 0) : 0));
-    lfs->gstate.pair[0] = (id != 0x3ff) ? pair[0] : 0;
-    lfs->gstate.pair[1] = (id != 0x3ff) ? pair[1] : 0;
+    // pair is NULL only with id 0x3ff
+    lfs->gstate.pair[0] = (id != 0x3ff && pair) ? pair[0] : 0;
+    lfs->gstate.pair[1] = (id != 0x3ff && pair) ? pair[1] : 0;
 }
 #endif
 
@@ -4932,7 +5434,7 @@ static int lfs_fs_desuperblock(lfs_t *lfs) {
             lfs->root[1]);
 
     lfs_mdir_t root;
-    int err = lfs_dir_fetch(lfs, &root, lfs->root);
+    int err = lfs_dir_fetch(lfs, &root, LFS_PAIR_COPY(lfs->root));
     if (err) {
         return err;
     }
@@ -4940,7 +5442,7 @@ static int lfs_fs_desuperblock(lfs_t *lfs) {
     // write a new superblock
     lfs_superblock_t superblock = {
         .version     = lfs_fs_disk_version(lfs),
-        .block_size  = lfs->cfg->block_size,
+        .block_size  = lfs_cfg(lfs)->block_size,
         .block_count = lfs->block_count,
         .name_max    = lfs->name_max,
         .file_max    = lfs->file_max,
@@ -4978,7 +5480,7 @@ static int lfs_fs_demove(lfs_t *lfs) {
 
     // fetch and delete the moved entry
     lfs_mdir_t movedir;
-    int err = lfs_dir_fetch(lfs, &movedir, lfs->gdisk.pair);
+    int err = lfs_dir_fetch(lfs, &movedir, LFS_PAIR_COPY(lfs->gdisk.pair));
     if (err) {
         return err;
     }
@@ -5091,7 +5593,10 @@ static int lfs_fs_deorphan(lfs_t *lfs, bool powerloss) {
                             pdir.tail[0], pdir.tail[1]);
 
                     // steal state
-                    err = lfs_dir_getgstate(lfs, &dir, &lfs->gdelta);
+                    // (through a copy, as LFS_PAIR_COPY)
+                    lfs_gstate_t ggdelta = lfs->gdelta;
+                    err = lfs_dir_getgstate(lfs, &dir, &ggdelta);
+                    lfs->gdelta = ggdelta;
                     if (err) {
                         return err;
                     }
@@ -5163,12 +5668,12 @@ static int lfs_fs_mkconsistent_(lfs_t *lfs) {
     if (!lfs_gstate_iszero(&delta)) {
         // lfs_dir_commit will implicitly write out any pending gstate
         lfs_mdir_t root;
-        err = lfs_dir_fetch(lfs, &root, lfs->root);
+        err = lfs_dir_fetch(lfs, &root, LFS_PAIR_COPY(lfs->root));
         if (err) {
             return err;
         }
 
-        err = lfs_dir_commit(lfs, &root, NULL, 0);
+        err = lfs_dir_commit(lfs, &root, LFS_NOATTRS, 0);
         if (err) {
             return err;
         }
@@ -5180,7 +5685,7 @@ static int lfs_fs_mkconsistent_(lfs_t *lfs) {
 
 static int lfs_fs_size_count(void *p, lfs_block_t block) {
     (void)block;
-    lfs_size_t *size = p;
+    lfs_size_t *size = lfs_size_from_data(p);
     *size += 1;
     return 0;
 }
@@ -5209,8 +5714,8 @@ static int lfs_fs_gc_(lfs_t *lfs) {
     // try to compact metadata pairs, note we can't really accomplish
     // anything if compact_thresh doesn't at least leave a prog_size
     // available
-    if (lfs->cfg->compact_thresh
-            < lfs->cfg->block_size - lfs->cfg->prog_size) {
+    if (lfs_cfg(lfs)->compact_thresh
+            < lfs_cfg(lfs)->block_size - lfs_cfg(lfs)->prog_size) {
         // iterate over all mdirs
         lfs_mdir_t mdir = {.tail = {0, 1}};
         while (!lfs_pair_isnull(mdir.tail)) {
@@ -5220,13 +5725,13 @@ static int lfs_fs_gc_(lfs_t *lfs) {
             }
 
             // not erased? exceeds our compaction threshold?
-            if (!mdir.erased || ((lfs->cfg->compact_thresh == 0)
-                    ? mdir.off > lfs->cfg->block_size - lfs->cfg->block_size/8
-                    : mdir.off > lfs->cfg->compact_thresh)) {
+            if (!mdir.erased || ((lfs_cfg(lfs)->compact_thresh == 0)
+                    ? mdir.off > lfs_cfg(lfs)->block_size - lfs_cfg(lfs)->block_size/8
+                    : mdir.off > lfs_cfg(lfs)->compact_thresh)) {
                 // the easiest way to trigger a compaction is to mark
                 // the mdir as unerased and add an empty commit
                 mdir.erased = false;
-                err = lfs_dir_commit(lfs, &mdir, NULL, 0);
+                err = lfs_dir_commit(lfs, &mdir, LFS_NOATTRS, 0);
                 if (err) {
                     return err;
                 }
@@ -5236,7 +5741,7 @@ static int lfs_fs_gc_(lfs_t *lfs) {
 
     // try to populate the lookahead buffer, unless it's already full
     if (lfs->lookahead.size < lfs_min(
-            8 * lfs->cfg->lookahead_size,
+            8 * lfs_cfg(lfs)->lookahead_size,
             lfs->block_count)) {
         err = lfs_alloc_scan(lfs);
         if (err) {
@@ -5251,7 +5756,7 @@ static int lfs_fs_gc_(lfs_t *lfs) {
 #ifndef LFS_READONLY
 #ifdef LFS_SHRINKNONRELOCATING
 static int lfs_shrink_checkblock(void *data, lfs_block_t block) {
-    lfs_size_t threshold = *((lfs_size_t*)data);
+    lfs_size_t threshold = *lfs_size_from_data(data);
     if (block >= threshold) {
         return LFS_ERR_NOTEMPTY;
     }
@@ -5284,7 +5789,7 @@ static int lfs_fs_grow_(lfs_t *lfs, lfs_size_t block_count) {
 
     // fetch the root
     lfs_mdir_t root;
-    err = lfs_dir_fetch(lfs, &root, lfs->root);
+    err = lfs_dir_fetch(lfs, &root, LFS_PAIR_COPY(lfs->root));
     if (err) {
         return err;
     }
@@ -5485,7 +5990,7 @@ static int lfs1_dir_fetch(lfs_t *lfs,
         }
 
         if ((0x7fffffff & test.size) < sizeof(test)+4 ||
-            (0x7fffffff & test.size) > lfs->cfg->block_size) {
+            (0x7fffffff & test.size) > lfs_cfg(lfs)->block_size) {
             continue;
         }
 
@@ -5769,7 +6274,7 @@ static int lfs_migrate_(lfs_t *lfs, const struct lfs_config *cfg) {
             lfs->root[0] = dir2.pair[0];
             lfs->root[1] = dir2.pair[1];
 
-            err = lfs_dir_commit(lfs, &dir2, NULL, 0);
+            err = lfs_dir_commit(lfs, &dir2, LFS_NOATTRS, 0);
             if (err) {
                 goto cleanup;
             }
@@ -5819,7 +6324,9 @@ static int lfs_migrate_(lfs_t *lfs, const struct lfs_config *cfg) {
                 }
 
                 uint16_t id;
-                err = lfs_dir_find(lfs, &dir2, &(const char*){name}, &id);
+                struct lfs_path p = lfs_path_view(name);
+                lfs_size_t off = 0;
+                err = lfs_dir_find(lfs, &dir2, &p, &off, &id);
                 if (!(err == LFS_ERR_NOENT && id != 0x3ff)) {
                     err = (err < 0) ? err : LFS_ERR_EXIST;
                     goto cleanup;
@@ -5923,8 +6430,8 @@ static int lfs_migrate_(lfs_t *lfs, const struct lfs_config *cfg) {
 
         lfs_superblock_t superblock = {
             .version     = LFS_DISK_VERSION,
-            .block_size  = lfs->cfg->block_size,
-            .block_count = lfs->cfg->block_count,
+            .block_size  = lfs_cfg(lfs)->block_size,
+            .block_count = lfs_cfg(lfs)->block_count,
             .name_max    = lfs->name_max,
             .file_max    = lfs->file_max,
             .attr_max    = lfs->attr_max,
@@ -5948,7 +6455,7 @@ static int lfs_migrate_(lfs_t *lfs, const struct lfs_config *cfg) {
 
         // force compaction to prevent accidentally mounting v1
         dir2.erased = false;
-        err = lfs_dir_commit(lfs, &dir2, NULL, 0);
+        err = lfs_dir_commit(lfs, &dir2, LFS_NOATTRS, 0);
         if (err) {
             goto cleanup;
         }
@@ -6037,7 +6544,7 @@ int lfs_mount(lfs_t *lfs, const struct lfs_config *cfg) {
 }
 
 int lfs_unmount(lfs_t *lfs) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6046,13 +6553,13 @@ int lfs_unmount(lfs_t *lfs) {
     err = lfs_unmount_(lfs);
 
     LFS_TRACE("lfs_unmount -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 #ifndef LFS_READONLY
 int lfs_remove(lfs_t *lfs, const char *path) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6061,14 +6568,14 @@ int lfs_remove(lfs_t *lfs, const char *path) {
     err = lfs_remove_(lfs, path);
 
     LFS_TRACE("lfs_remove -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 #ifndef LFS_READONLY
 int lfs_rename(lfs_t *lfs, const char *oldpath, const char *newpath) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6077,13 +6584,13 @@ int lfs_rename(lfs_t *lfs, const char *oldpath, const char *newpath) {
     err = lfs_rename_(lfs, oldpath, newpath);
 
     LFS_TRACE("lfs_rename -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 int lfs_stat(lfs_t *lfs, const char *path, struct lfs_info *info) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6092,13 +6599,13 @@ int lfs_stat(lfs_t *lfs, const char *path, struct lfs_info *info) {
     err = lfs_stat_(lfs, path, info);
 
     LFS_TRACE("lfs_stat -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 lfs_ssize_t lfs_getattr(lfs_t *lfs, const char *path,
-        uint8_t type, void *buffer, lfs_size_t size) {
-    int err = LFS_LOCK(lfs->cfg);
+        uint8_t type, void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6108,14 +6615,14 @@ lfs_ssize_t lfs_getattr(lfs_t *lfs, const char *path,
     lfs_ssize_t res = lfs_getattr_(lfs, path, type, buffer, size);
 
     LFS_TRACE("lfs_getattr -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 #ifndef LFS_READONLY
 int lfs_setattr(lfs_t *lfs, const char *path,
-        uint8_t type, const void *buffer, lfs_size_t size) {
-    int err = LFS_LOCK(lfs->cfg);
+        uint8_t type, const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6125,14 +6632,14 @@ int lfs_setattr(lfs_t *lfs, const char *path,
     err = lfs_setattr_(lfs, path, type, buffer, size);
 
     LFS_TRACE("lfs_setattr -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 #ifndef LFS_READONLY
 int lfs_removeattr(lfs_t *lfs, const char *path, uint8_t type) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6141,25 +6648,25 @@ int lfs_removeattr(lfs_t *lfs, const char *path, uint8_t type) {
     err = lfs_removeattr_(lfs, path, type);
 
     LFS_TRACE("lfs_removeattr -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 #ifndef LFS_NO_MALLOC
 int lfs_file_open(lfs_t *lfs, lfs_file_t *file, const char *path, int flags) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_open(%p, %p, \"%s\", %x)",
             (void*)lfs, (void*)file, path, (unsigned)flags);
-    LFS_ASSERT(!lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(!lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     err = lfs_file_open_(lfs, file, path, flags);
 
     LFS_TRACE("lfs_file_open -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
@@ -6167,7 +6674,7 @@ int lfs_file_open(lfs_t *lfs, lfs_file_t *file, const char *path, int flags) {
 int lfs_file_opencfg(lfs_t *lfs, lfs_file_t *file,
         const char *path, int flags,
         const struct lfs_file_config *cfg) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6175,135 +6682,135 @@ int lfs_file_opencfg(lfs_t *lfs, lfs_file_t *file,
                  ".buffer=%p, .attrs=%p, .attr_count=%"PRIu32"})",
             (void*)lfs, (void*)file, path, (unsigned)flags,
             (void*)cfg, cfg->buffer, (void*)cfg->attrs, cfg->attr_count);
-    LFS_ASSERT(!lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(!lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     err = lfs_file_opencfg_(lfs, file, path, flags, cfg);
 
     LFS_TRACE("lfs_file_opencfg -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 int lfs_file_close(lfs_t *lfs, lfs_file_t *file) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_close(%p, %p)", (void*)lfs, (void*)file);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     err = lfs_file_close_(lfs, file);
 
     LFS_TRACE("lfs_file_close -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 #ifndef LFS_READONLY
 int lfs_file_sync(lfs_t *lfs, lfs_file_t *file) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_sync(%p, %p)", (void*)lfs, (void*)file);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     err = lfs_file_sync_(lfs, file);
 
     LFS_TRACE("lfs_file_sync -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 lfs_ssize_t lfs_file_read(lfs_t *lfs, lfs_file_t *file,
-        void *buffer, lfs_size_t size) {
-    int err = LFS_LOCK(lfs->cfg);
+        void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_read(%p, %p, %p, %"PRIu32")",
             (void*)lfs, (void*)file, buffer, size);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     lfs_ssize_t res = lfs_file_read_(lfs, file, buffer, size);
 
     LFS_TRACE("lfs_file_read -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 #ifndef LFS_READONLY
 lfs_ssize_t lfs_file_write(lfs_t *lfs, lfs_file_t *file,
-        const void *buffer, lfs_size_t size) {
-    int err = LFS_LOCK(lfs->cfg);
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size) {
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_write(%p, %p, %p, %"PRIu32")",
             (void*)lfs, (void*)file, buffer, size);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     lfs_ssize_t res = lfs_file_write_(lfs, file, buffer, size);
 
     LFS_TRACE("lfs_file_write -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 #endif
 
 lfs_soff_t lfs_file_seek(lfs_t *lfs, lfs_file_t *file,
         lfs_soff_t off, int whence) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_seek(%p, %p, %"PRId32", %d)",
             (void*)lfs, (void*)file, off, whence);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     lfs_soff_t res = lfs_file_seek_(lfs, file, off, whence);
 
     LFS_TRACE("lfs_file_seek -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 #ifndef LFS_READONLY
 int lfs_file_truncate(lfs_t *lfs, lfs_file_t *file, lfs_off_t size) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_truncate(%p, %p, %"PRIu32")",
             (void*)lfs, (void*)file, size);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     err = lfs_file_truncate_(lfs, file, size);
 
     LFS_TRACE("lfs_file_truncate -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 lfs_soff_t lfs_file_tell(lfs_t *lfs, lfs_file_t *file) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_tell(%p, %p)", (void*)lfs, (void*)file);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     lfs_soff_t res = lfs_file_tell_(lfs, file);
 
     LFS_TRACE("lfs_file_tell -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 int lfs_file_rewind(lfs_t *lfs, lfs_file_t *file) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6312,28 +6819,28 @@ int lfs_file_rewind(lfs_t *lfs, lfs_file_t *file) {
     err = lfs_file_rewind_(lfs, file);
 
     LFS_TRACE("lfs_file_rewind -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 lfs_soff_t lfs_file_size(lfs_t *lfs, lfs_file_t *file) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_file_size(%p, %p)", (void*)lfs, (void*)file);
-    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)file));
+    LFS_ASSERT(lfs_mlist_isopen(lfs->mlist, lfs_file_mlist(file)));
 
     lfs_soff_t res = lfs_file_size_(lfs, file);
 
     LFS_TRACE("lfs_file_size -> %"PRIu32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 #ifndef LFS_READONLY
 int lfs_mkdir(lfs_t *lfs, const char *path) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6342,28 +6849,28 @@ int lfs_mkdir(lfs_t *lfs, const char *path) {
     err = lfs_mkdir_(lfs, path);
 
     LFS_TRACE("lfs_mkdir -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 int lfs_dir_open(lfs_t *lfs, lfs_dir_t *dir, const char *path) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
     LFS_TRACE("lfs_dir_open(%p, %p, \"%s\")", (void*)lfs, (void*)dir, path);
-    LFS_ASSERT(!lfs_mlist_isopen(lfs->mlist, (struct lfs_mlist*)dir));
+    LFS_ASSERT(!lfs_mlist_isopen(lfs->mlist, lfs_dir_mlist(dir)));
 
     err = lfs_dir_open_(lfs, dir, path);
 
     LFS_TRACE("lfs_dir_open -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 int lfs_dir_close(lfs_t *lfs, lfs_dir_t *dir) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6372,12 +6879,12 @@ int lfs_dir_close(lfs_t *lfs, lfs_dir_t *dir) {
     err = lfs_dir_close_(lfs, dir);
 
     LFS_TRACE("lfs_dir_close -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 int lfs_dir_read(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6387,12 +6894,12 @@ int lfs_dir_read(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info) {
     err = lfs_dir_read_(lfs, dir, info);
 
     LFS_TRACE("lfs_dir_read -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 int lfs_dir_seek(lfs_t *lfs, lfs_dir_t *dir, lfs_off_t off) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6402,12 +6909,12 @@ int lfs_dir_seek(lfs_t *lfs, lfs_dir_t *dir, lfs_off_t off) {
     err = lfs_dir_seek_(lfs, dir, off);
 
     LFS_TRACE("lfs_dir_seek -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 lfs_soff_t lfs_dir_tell(lfs_t *lfs, lfs_dir_t *dir) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6416,12 +6923,12 @@ lfs_soff_t lfs_dir_tell(lfs_t *lfs, lfs_dir_t *dir) {
     lfs_soff_t res = lfs_dir_tell_(lfs, dir);
 
     LFS_TRACE("lfs_dir_tell -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 int lfs_dir_rewind(lfs_t *lfs, lfs_dir_t *dir) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6430,12 +6937,12 @@ int lfs_dir_rewind(lfs_t *lfs, lfs_dir_t *dir) {
     err = lfs_dir_rewind_(lfs, dir);
 
     LFS_TRACE("lfs_dir_rewind -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 int lfs_fs_stat(lfs_t *lfs, struct lfs_fsinfo *fsinfo) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6444,12 +6951,12 @@ int lfs_fs_stat(lfs_t *lfs, struct lfs_fsinfo *fsinfo) {
     err = lfs_fs_stat_(lfs, fsinfo);
 
     LFS_TRACE("lfs_fs_stat -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 lfs_ssize_t lfs_fs_size(lfs_t *lfs) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6458,12 +6965,12 @@ lfs_ssize_t lfs_fs_size(lfs_t *lfs) {
     lfs_ssize_t res = lfs_fs_size_(lfs);
 
     LFS_TRACE("lfs_fs_size -> %"PRId32, res);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return res;
 }
 
 int lfs_fs_traverse(lfs_t *lfs, int (*cb)(void *, lfs_block_t), void *data) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6473,13 +6980,13 @@ int lfs_fs_traverse(lfs_t *lfs, int (*cb)(void *, lfs_block_t), void *data) {
     err = lfs_fs_traverse_(lfs, cb, data, true);
 
     LFS_TRACE("lfs_fs_traverse -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 
 #ifndef LFS_READONLY
 int lfs_fs_mkconsistent(lfs_t *lfs) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6488,14 +6995,14 @@ int lfs_fs_mkconsistent(lfs_t *lfs) {
     err = lfs_fs_mkconsistent_(lfs);
 
     LFS_TRACE("lfs_fs_mkconsistent -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 #ifndef LFS_READONLY
 int lfs_fs_gc(lfs_t *lfs) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6504,14 +7011,14 @@ int lfs_fs_gc(lfs_t *lfs) {
     err = lfs_fs_gc_(lfs);
 
     LFS_TRACE("lfs_fs_gc -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif
 
 #ifndef LFS_READONLY
 int lfs_fs_grow(lfs_t *lfs, lfs_size_t block_count) {
-    int err = LFS_LOCK(lfs->cfg);
+    int err = LFS_LOCK(lfs_cfg(lfs));
     if (err) {
         return err;
     }
@@ -6520,7 +7027,7 @@ int lfs_fs_grow(lfs_t *lfs, lfs_size_t block_count) {
     err = lfs_fs_grow_(lfs, block_count);
 
     LFS_TRACE("lfs_fs_grow -> %d", err);
-    LFS_UNLOCK(lfs->cfg);
+    LFS_UNLOCK(lfs_cfg(lfs));
     return err;
 }
 #endif

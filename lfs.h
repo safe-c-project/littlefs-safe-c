@@ -10,6 +10,25 @@
 
 #include "lfs_util.h"
 
+// An LFS_CONFIG may replace lfs_util.h, which defines the Safe C annotations.
+#ifndef LFS_COUNTED_BY
+#define LFS_COUNTED_BY(n)
+#define LFS_COUNTED_BY_OR_NULL(n)
+#define LFS_SIZED_BY(n)
+#define LFS_SIZED_BY_OR_NULL(n)
+#define LFS_NULLABLE
+#define LFS_UNSAFE
+#define LFS_SINGLE
+#define LFS_BIDI
+#define LFS_FORGE(T, p, size) ((T)(p))
+#define LFS_STRVIEW(s) (s)
+#define LFS_VIEW
+#define LFS_OWNED
+#define LFS_STATIC
+#define LFS_UNCHECKED
+#define LFS_TAKE(x) (x)
+#endif
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -155,21 +174,25 @@ enum lfs_whence_flags {
 
 
 // Configuration provided during initialization of the littlefs
+//
+// The config must stay valid while the filesystem is mounted. Under Safe C
+// its context and buffers are _Static: a static config with static buffers,
+// as on a microcontroller.
 struct lfs_config {
     // Opaque user provided context that can be used to pass
     // information to the block device operations
-    void *context;
+    void *LFS_STATIC LFS_NULLABLE context;
 
     // Read a region in a block. Negative error codes are propagated
     // to the user.
     int (*read)(const struct lfs_config *c, lfs_block_t block,
-            lfs_off_t off, void *buffer, lfs_size_t size);
+            lfs_off_t off, void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 
     // Program a region in a block. The block must have previously
     // been erased. Negative error codes are propagated to the user.
     // May return LFS_ERR_CORRUPT if the block should be considered bad.
     int (*prog)(const struct lfs_config *c, lfs_block_t block,
-            lfs_off_t off, const void *buffer, lfs_size_t size);
+            lfs_off_t off, const void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 
     // Erase a block. A block must be erased before being programmed.
     // The state of an erased block is undefined. Negative error codes
@@ -243,15 +266,15 @@ struct lfs_config {
 
     // Optional statically allocated read buffer. Must be cache_size.
     // By default lfs_malloc is used to allocate this buffer.
-    void *read_buffer;
+    void *LFS_STATIC LFS_NULLABLE LFS_SIZED_BY_OR_NULL(cache_size) read_buffer;
 
     // Optional statically allocated program buffer. Must be cache_size.
     // By default lfs_malloc is used to allocate this buffer.
-    void *prog_buffer;
+    void *LFS_STATIC LFS_NULLABLE LFS_SIZED_BY_OR_NULL(cache_size) prog_buffer;
 
     // Optional statically allocated lookahead buffer. Must be lookahead_size.
     // By default lfs_malloc is used to allocate this buffer.
-    void *lookahead_buffer;
+    void *LFS_STATIC LFS_NULLABLE LFS_SIZED_BY_OR_NULL(lookahead_size) lookahead_buffer;
 
     // Optional upper limit on length of file names in bytes. No downside for
     // larger names except the size of the info struct which is controlled by
@@ -337,7 +360,7 @@ struct lfs_attr {
     uint8_t type;
 
     // Pointer to buffer containing the attribute
-    void *buffer;
+    void *LFS_STATIC LFS_SIZED_BY(size) buffer;
 
     // Size of attribute in bytes, limited to LFS_ATTR_MAX
     lfs_size_t size;
@@ -347,7 +370,7 @@ struct lfs_attr {
 struct lfs_file_config {
     // Optional statically allocated file buffer. Must be cache_size.
     // By default lfs_malloc is used to allocate this buffer.
-    void *buffer;
+    void *LFS_STATIC LFS_NULLABLE buffer;
 
     // Optional list of custom attributes related to the file. If the file
     // is opened with read access, these attributes will be read from disk
@@ -360,7 +383,8 @@ struct lfs_file_config {
     // than the buffer, it will be padded with zeros. If the stored attribute
     // is larger, then it will be silently truncated. If the attribute is not
     // found, it will be created implicitly.
-    struct lfs_attr *attrs;
+    struct lfs_attr *LFS_UNCHECKED LFS_NULLABLE
+            LFS_COUNTED_BY_OR_NULL(attr_count) attrs;
 
     // Number of custom attributes in the list
     lfs_size_t attr_count;
@@ -372,7 +396,16 @@ typedef struct lfs_cache {
     lfs_block_t block;
     lfs_off_t off;
     lfs_size_t size;
-    uint8_t *buffer;
+    // Capacity of buffer: cfg->cache_size, kept here so Safe C can check
+    // every access against it.
+    lfs_size_t buffer_size;
+    // The cache's bytes: the user's static buffer from the config, or
+    // alloc. _Unchecked: lfs_file_flush's copy of the read cache shares it.
+    uint8_t *LFS_UNCHECKED LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(buffer_size)
+            buffer;
+    // What littlefs allocated for buffer (lfs_malloc), freed with lfs_free;
+    // NULL when buffer is the user's.
+    uint8_t *LFS_OWNED LFS_NULLABLE alloc;
 } lfs_cache_t;
 
 typedef struct lfs_mdir {
@@ -388,7 +421,7 @@ typedef struct lfs_mdir {
 
 // littlefs directory type
 typedef struct lfs_dir {
-    struct lfs_dir *next;
+    struct lfs_dir *LFS_UNCHECKED LFS_NULLABLE next;
     uint16_t id;
     uint8_t type;
     lfs_mdir_t m;
@@ -399,7 +432,7 @@ typedef struct lfs_dir {
 
 // littlefs file type
 typedef struct lfs_file {
-    struct lfs_file *next;
+    struct lfs_file *LFS_UNCHECKED LFS_NULLABLE next;
     uint16_t id;
     uint8_t type;
     lfs_mdir_t m;
@@ -415,7 +448,7 @@ typedef struct lfs_file {
     lfs_off_t off;
     lfs_cache_t cache;
 
-    const struct lfs_file_config *cfg;
+    const struct lfs_file_config *LFS_UNCHECKED cfg;
 } lfs_file_t;
 
 typedef struct lfs_superblock {
@@ -439,11 +472,11 @@ typedef struct lfs {
 
     lfs_block_t root[2];
     struct lfs_mlist {
-        struct lfs_mlist *next;
+        struct lfs_mlist *LFS_UNCHECKED LFS_NULLABLE next;
         uint16_t id;
         uint8_t type;
         lfs_mdir_t m;
-    } *mlist;
+    } *LFS_UNCHECKED LFS_NULLABLE mlist;
     uint32_t seed;
 
     lfs_gstate_t gstate;
@@ -455,10 +488,15 @@ typedef struct lfs {
         lfs_block_t size;
         lfs_block_t next;
         lfs_block_t ckpoint;
-        uint8_t *buffer;
+        // Capacity of buffer: cfg->lookahead_size.
+        lfs_size_t buffer_size;
+        // As in lfs_cache_t.
+        uint8_t *LFS_UNCHECKED LFS_NULLABLE LFS_COUNTED_BY_OR_NULL(buffer_size)
+                buffer;
+        uint8_t *LFS_OWNED LFS_NULLABLE alloc;
     } lookahead;
 
-    const struct lfs_config *cfg;
+    const struct lfs_config *LFS_UNCHECKED cfg;
     lfs_size_t block_count;
     lfs_size_t name_max;
     lfs_size_t file_max;
@@ -539,7 +577,7 @@ int lfs_stat(lfs_t *lfs, const char *path, struct lfs_info *info);
 // of the size of the buffer. This can be used to dynamically allocate a buffer
 // or check for existence.
 lfs_ssize_t lfs_getattr(lfs_t *lfs, const char *path,
-        uint8_t type, void *buffer, lfs_size_t size);
+        uint8_t type, void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 
 #ifndef LFS_READONLY
 // Set custom attributes
@@ -550,7 +588,7 @@ lfs_ssize_t lfs_getattr(lfs_t *lfs, const char *path,
 //
 // Returns a negative error code on failure.
 int lfs_setattr(lfs_t *lfs, const char *path,
-        uint8_t type, const void *buffer, lfs_size_t size);
+        uint8_t type, const void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 #endif
 
 #ifndef LFS_READONLY
@@ -612,7 +650,7 @@ int lfs_file_sync(lfs_t *lfs, lfs_file_t *file);
 // Takes a buffer and size indicating where to store the read data.
 // Returns the number of bytes read, or a negative error code on failure.
 lfs_ssize_t lfs_file_read(lfs_t *lfs, lfs_file_t *file,
-        void *buffer, lfs_size_t size);
+        void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 
 #ifndef LFS_READONLY
 // Write data to file
@@ -622,7 +660,7 @@ lfs_ssize_t lfs_file_read(lfs_t *lfs, lfs_file_t *file,
 //
 // Returns the number of bytes written, or a negative error code on failure.
 lfs_ssize_t lfs_file_write(lfs_t *lfs, lfs_file_t *file,
-        const void *buffer, lfs_size_t size);
+        const void *LFS_SIZED_BY(size) buffer, lfs_size_t size);
 #endif
 
 // Change the position of the file
