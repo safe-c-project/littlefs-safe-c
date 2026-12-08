@@ -1,3 +1,9 @@
+> **This is littlefs ported to [Safe C](https://github.com/safe-c-project/safe-c).** `lfs.c` and `lfs_util.c` compile under `clang -fsafe-c` with 0 errors, ownership checks included, both hosted and bare metal (freestanding, no libc). Out-of-bounds access, null dereference and use after free are refused at compile time or stop at run time. littlefs's own 11,766 tests pass, and reading 24,000 corrupted flash images gives the same output as upstream.
+>
+> The port also found a real upstream bug independently: a corrupt image can make `lfs_dir_traverse` read past a stack object ([littlefs #1213](https://github.com/littlefs-project/littlefs/issues/1213), [our note](https://github.com/littlefs-project/littlefs/issues/1213#issuecomment-7511477127)). Here it is rejected with `LFS_ERR_CORRUPT`.
+>
+> What changed and why: [PORT.md](PORT.md). The diff against upstream: [pull request #1](https://github.com/safe-c-project/littlefs-safe-c/pull/1). Plain C builds are unchanged: the annotations are macros that expand to nothing.
+
 ## littlefs
 
 A little fail-safe filesystem designed for microcontrollers.

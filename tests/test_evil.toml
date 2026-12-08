@@ -120,7 +120,8 @@ code = '''
     assert(info.size == SIZE);
 
     lfs_file_open(&lfs, &file, "file_here", LFS_O_RDONLY) => 0;
-    lfs_file_read(&lfs, &file, buffer, SIZE) => LFS_ERR_CORRUPT;
+    // at most sizeof(buffer): SIZE (up to 100000) is the faked file size
+    lfs_file_read(&lfs, &file, buffer, lfs_min(SIZE, sizeof(buffer))) => LFS_ERR_CORRUPT;
     lfs_file_close(&lfs, &file) => 0;
 
     // any allocs that traverse CTZ must unfortunately must fail

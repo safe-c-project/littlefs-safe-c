@@ -47,6 +47,44 @@
 #ifndef LFS_NO_MALLOC
 #include <stdlib.h>
 #endif
+
+// Safe C annotations: checked by `clang -fsafe-c` (which defines __SAFE_C__
+// and includes safec.h), empty for every other compiler. lfs.h repeats the
+// empty forms for an LFS_CONFIG that replaces this file.
+#if defined(__SAFE_C__) && !defined(__cplusplus)
+#define LFS_COUNTED_BY(n) __counted_by(n)
+#define LFS_COUNTED_BY_OR_NULL(n) __counted_by_or_null(n)
+#define LFS_SIZED_BY(n) __sized_by(n)
+#define LFS_SIZED_BY_OR_NULL(n) __sized_by_or_null(n)
+#define LFS_NULLABLE _Nullable
+#define LFS_UNSAFE __unsafe
+#define LFS_SINGLE __single
+#define LFS_BIDI __bidi_indexable
+#define LFS_FORGE(T, p, size) __unsafe_forge_bidi_indexable(T, p, size)
+#define LFS_STRVIEW(s) __null_terminated_to_indexable(s)
+#define LFS_VIEW _View
+#define LFS_OWNED _Owned
+#define LFS_STATIC _Static
+#define LFS_UNCHECKED _Unchecked
+#define LFS_TAKE(x) _Take(x)
+#else
+#define LFS_COUNTED_BY(n)
+#define LFS_COUNTED_BY_OR_NULL(n)
+#define LFS_SIZED_BY(n)
+#define LFS_SIZED_BY_OR_NULL(n)
+#define LFS_NULLABLE
+#define LFS_UNSAFE
+#define LFS_SINGLE
+#define LFS_BIDI
+#define LFS_FORGE(T, p, size) ((T)(p))
+#define LFS_STRVIEW(s) (s)
+#define LFS_VIEW
+#define LFS_OWNED
+#define LFS_STATIC
+#define LFS_UNCHECKED
+#define LFS_TAKE(x) (x)
+#endif
+
 #ifndef LFS_NO_ASSERT
 #include <assert.h>
 #endif
@@ -229,20 +267,38 @@ static inline uint32_t lfs_tobe32(uint32_t a) {
     return lfs_frombe32(a);
 }
 
+// A void * buffer as its bytes, keeping its bounds. Safe C refuses every
+// conversion from void *; bytes hold no pointers and need no alignment, and
+// Safe C already refuses passing a struct that holds pointers as void *, so
+// reading or writing the bytes cannot forge a pointer.
+static inline const uint8_t *LFS_COUNTED_BY(size) lfs_cbytes(
+        const void *LFS_SIZED_BY(size) buffer, size_t size) {
+    (void)size;
+    LFS_UNSAFE { return (const uint8_t *)buffer; }
+}
+
+static inline uint8_t *LFS_COUNTED_BY(size) lfs_bytes(
+        void *LFS_SIZED_BY(size) buffer, size_t size) {
+    (void)size;
+    LFS_UNSAFE { return (uint8_t *)buffer; }
+}
+
 // Calculate CRC-32 with polynomial = 0x04c11db7
 #ifdef LFS_CRC
-static inline uint32_t lfs_crc(uint32_t crc, const void *buffer, size_t size) {
+static inline uint32_t lfs_crc(uint32_t crc,
+        const void *LFS_SIZED_BY(size) buffer, size_t size) {
     return LFS_CRC(crc, buffer, size);
 }
 #else
-uint32_t lfs_crc(uint32_t crc, const void *buffer, size_t size);
+uint32_t lfs_crc(uint32_t crc, const void *LFS_SIZED_BY(size) buffer, size_t size);
 #endif
 
 // Allocate memory, only used if buffers are not provided to littlefs
 //
 // littlefs current has no alignment requirements, as it only allocates
 // byte-level buffers.
-static inline void *lfs_malloc(size_t size) {
+static inline void *LFS_OWNED LFS_NULLABLE LFS_SIZED_BY_OR_NULL(size)
+        lfs_malloc(size_t size) {
 #if defined(LFS_MALLOC)
     return LFS_MALLOC(size);
 #elif !defined(LFS_NO_MALLOC)
@@ -254,13 +310,13 @@ static inline void *lfs_malloc(size_t size) {
 }
 
 // Deallocate memory, only used if buffers are not provided to littlefs
-static inline void lfs_free(void *p) {
+static inline void lfs_free(void *LFS_OWNED LFS_NULLABLE p) {
 #if defined(LFS_FREE)
     LFS_FREE(p);
 #elif !defined(LFS_NO_MALLOC)
     free(p);
 #else
-    (void)p;
+    (void)LFS_TAKE(p);
 #endif
 }
 

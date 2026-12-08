@@ -1336,9 +1336,11 @@ static void run_powerloss_none(
     (void)suite;
 
     // create block device and configuration
-    lfs_emubd_t bd;
-
-    struct lfs_config cfg = {
+    // static: lfs.h asks that the config, and the context and buffers it
+    // points to, outlive the mount (Safe C's _Static)
+    static lfs_emubd_t bd;
+    static struct lfs_config cfg;
+    cfg = (struct lfs_config){
         .context            = &bd,
         .read               = lfs_emubd_read,
         .prog               = lfs_emubd_prog,
@@ -1413,11 +1415,14 @@ static void run_powerloss_linear(
     (void)suite;
 
     // create block device and configuration
-    lfs_emubd_t bd;
+    // static: lfs.h asks that the config, and the context and buffers it
+    // points to, outlive the mount (Safe C's _Static)
+    static lfs_emubd_t bd;
     jmp_buf powerloss_jmp;
     volatile lfs_emubd_powercycles_t i = 1;
 
-    struct lfs_config cfg = {
+    static struct lfs_config cfg;
+    cfg = (struct lfs_config){
         .context            = &bd,
         .read               = lfs_emubd_read,
         .prog               = lfs_emubd_prog,
@@ -1509,11 +1514,14 @@ static void run_powerloss_log(
     (void)suite;
 
     // create block device and configuration
-    lfs_emubd_t bd;
+    // static: lfs.h asks that the config, and the context and buffers it
+    // points to, outlive the mount (Safe C's _Static)
+    static lfs_emubd_t bd;
     jmp_buf powerloss_jmp;
     volatile lfs_emubd_powercycles_t i = 1;
 
-    struct lfs_config cfg = {
+    static struct lfs_config cfg;
+    cfg = (struct lfs_config){
         .context            = &bd,
         .read               = lfs_emubd_read,
         .prog               = lfs_emubd_prog,
@@ -1603,11 +1611,14 @@ static void run_powerloss_cycles(
     (void)suite;
 
     // create block device and configuration
-    lfs_emubd_t bd;
+    // static: lfs.h asks that the config, and the context and buffers it
+    // points to, outlive the mount (Safe C's _Static)
+    static lfs_emubd_t bd;
     jmp_buf powerloss_jmp;
     volatile size_t i = 0;
 
-    struct lfs_config cfg = {
+    static struct lfs_config cfg;
+    cfg = (struct lfs_config){
         .context            = &bd,
         .read               = lfs_emubd_read,
         .prog               = lfs_emubd_prog,
@@ -1797,9 +1808,11 @@ static void run_powerloss_exhaustive(
     (void)suite;
 
     // create block device and configuration
-    lfs_emubd_t bd;
-
-    struct lfs_config cfg = {
+    // static: lfs.h asks that the config, and the context and buffers it
+    // points to, outlive the mount (Safe C's _Static)
+    static lfs_emubd_t bd;
+    static struct lfs_config cfg;
+    cfg = (struct lfs_config){
         .context            = &bd,
         .read               = lfs_emubd_read,
         .prog               = lfs_emubd_prog,
